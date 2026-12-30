@@ -79,3 +79,22 @@ TEST(Evaluation, CsvParserHandlesCrlfQuotedNewlinesAndRejectsTrailingJunk) {
 
   EXPECT_THROW(mila::load_labels_csv(invalid.path), std::runtime_error);
 }
+
+TEST(Evaluation, StrictLabelsAndUtf8Bom) {
+  TempCsv valid("\xEF\xBB\xBFsubmission_a,submission_b,label,relationship,split,family\n"
+                "a.cpp,b.cpp,1,exact_copy,dev,fam\n");
+  ASSERT_FALSE(valid.path.empty());
+  EXPECT_EQ(mila::load_labels_csv(valid.path).size(), 1u);
+
+  for (const std::string label : {"+1", " 1", "1 "}) {
+    TempCsv invalid("submission_a,submission_b,label,relationship,split,family\n"
+                    "a.cpp,b.cpp," + label + ",exact_copy,dev,fam\n");
+    EXPECT_THROW(mila::load_labels_csv(invalid.path), std::runtime_error);
+  }
+  TempCsv empty("submission_a,submission_b,label,relationship,split,family\n"
+                "a.cpp,b.cpp,1,,dev,fam\n");
+  EXPECT_THROW(mila::load_labels_csv(empty.path), std::runtime_error);
+  TempCsv bad_split("submission_a,submission_b,label,relationship,split,family\n"
+                    "a.cpp,b.cpp,1,exact_copy,all,fam\n");
+  EXPECT_THROW(mila::load_labels_csv(bad_split.path), std::runtime_error);
+}

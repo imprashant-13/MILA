@@ -3,6 +3,8 @@
 #include "mila/tokenizer.hpp"
 
 #include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -145,76 +147,86 @@ void bench_compare(std::size_t n_current,
   }
 }
 
-void bench_tokenize(const std::filesystem::path& dir, const std::vector<std::size_t>& thread_counts) {
-  std::vector<std::filesystem::path> files;
-  for (const auto& entry : std::filesystem::recursive_directory_iterator(dir)) {
-    if (entry.is_regular_file() && entry.path().extension() == ".cpp") {
-      files.push_back(entry.path());
-    }
+
+bool run_child_workload(const char* executable, int workload, std::size_t threads, double& rss_mib) {
+  const pid_t pid = fork();
+  if (pid == 0) {
+    const std::string workload_arg = std::to_string(workload);
+    const std::string threads_arg = std::to_string(threads);
+    execl(executable, executable, "--run-one", workload_arg.c_str(), threads_arg.c_str(), nullptr);
+    _exit(127);
   }
-  if (files.empty()) {
-    return;
+  if (pid < 0) {
+    return false;
   }
 
-  // Warm up once before measuring threads.
-  (void)mila::tokenize_file(files[0]);
-
-  std::cout << "\nTokenize benchmark: files=" << files.size() << " dir=" << dir.string() << "\n";
-  std::cout << "| Threads | Tokenize (ms) | Files/s | Total tokens | Peak RSS (MiB) |\n";
-  std::cout << "|---:|---:|---:|---:|---:|\n";
-
-  for (std::size_t threads : thread_counts) {
-    std::atomic<std::size_t> next_idx{0};
-    std::atomic<std::size_t> total_tokens{0};
-
-    const auto start = Clock::now();
-    auto worker = [&] {
-      std::size_t local_tokens = 0;
-      for (;;) {
-        const std::size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-        if (i >= files.size()) {
-          break;
-        }
-        const auto res = mila::tokenize_file(files[i]);
-        if (res.ok) {
-          local_tokens += res.tokens.size();
-        }
-      }
-      total_tokens.fetch_add(local_tokens, std::memory_order_relaxed);
-    };
-
-    if (threads <= 1) {
-      worker();
-    } else {
-      mila::ThreadPool pool(threads);
-      std::vector<std::future<void>> futures;
-      for (std::size_t w = 0; w < threads; ++w) {
-        futures.push_back(pool.submit(worker));
-      }
-      for (auto& f : futures) {
-        f.get();
-      }
-    }
-
-    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-    std::cout << std::fixed << std::setprecision(1)
-              << "| " << threads << " | " << ms << " | "
-              << (static_cast<double>(files.size()) / (ms / 1000.0)) << " | "
-              << total_tokens.load() << " | " << peak_rss_mib() << " |\n";
+  struct rusage usage{};
+  int status = 0;
+  if (wait4(pid, &status, 0, &usage) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    return false;
   }
+  rss_mib = static_cast<double>(usage.ru_maxrss) / 1024.0;
+  return true;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::vector<std::size_t> threads{1, 2, 4, 8};
+  if (argc == 4 && std::string(argv[1]) == "--run-one") {
+    const int workload = std::stoi(argv[2]);
+    const auto threads = static_cast<std::size_t>(std::stoul(argv[3]));
 
-  if (argc > 1) {
-    bench_tokenize(argv[1], threads);
+    if (workload == 3) {
+      std::vector<mila::Token> raw;
+      raw.reserve(2500);
+      for (int i = 0; i < 500; ++i) {
+        raw.push_back({mila::TokenKind::Keyword, "int"});
+        raw.push_back({mila::TokenKind::Identifier, "x"});
+        raw.push_back({mila::TokenKind::Punctuator, "="});
+        raw.push_back({mila::TokenKind::Literal, "0"});
+        raw.push_back({mila::TokenKind::Punctuator, ";"});
+      }
+
+      const auto tokens = mila::normalize_tokens(raw, mila::NormalizationMode::LocalConsistent);
+      const auto begin = Clock::now();
+      const auto metrics = mila::compare_fingerprinted(
+          tokens, tokens, 10, mila::NormalizationMode::LocalConsistent);
+      const double elapsed_ms =
+          std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+
+      std::cout << "adversarial_500x_ms=" << elapsed_ms
+                << " regions=" << metrics.regions.size() << '\n';
+      return 0;
+    }
+
+    if (workload == 0) {
+      bench_compare(100, 30, 220, 10, mila::NormalizationMode::LocalConsistent,
+                    mila::MatchMode::Exact, {threads});
+    } else if (workload == 1) {
+      bench_compare(200, 50, 220, 10, mila::NormalizationMode::LocalConsistent,
+                    mila::MatchMode::Exact, {threads});
+    } else {
+      bench_compare(100, 30, 220, 10, mila::NormalizationMode::LocalConsistent,
+                    mila::MatchMode::Approximate, {threads});
+    }
+    return 0;
   }
 
-  bench_compare(100, 30, 220, 10, mila::NormalizationMode::LocalConsistent, mila::MatchMode::Exact, threads);
-  bench_compare(200, 50, 220, 10, mila::NormalizationMode::LocalConsistent, mila::MatchMode::Exact, threads);
-  bench_compare(100, 30, 220, 10, mila::NormalizationMode::LocalConsistent, mila::MatchMode::Approximate, threads);
+  for (int workload = 0; workload < 3; ++workload) {
+    for (std::size_t threads : {1u, 2u, 4u, 8u}) {
+      double rss_mib = 0.0;
+      if (!run_child_workload(argv[0], workload, threads, rss_mib)) {
+        return 1;
+      }
+      std::cout << "child workload=" << workload << " threads=" << threads
+                << " peak_rss_mib=" << rss_mib << '\n';
+    }
+  }
+
+  double adversarial_rss_mib = 0.0;
+  if (!run_child_workload(argv[0], 3, 1, adversarial_rss_mib)) {
+    return 1;
+  }
+  std::cout << "adversarial_peak_rss_mib=" << adversarial_rss_mib << '\n';
   return 0;
 }

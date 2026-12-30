@@ -25,6 +25,7 @@ struct AnalysisOptions {
   std::size_t kgram_size = 10;
   std::size_t max_gap = 6;
   double threshold = 0.0;
+  std::optional<double> containment_threshold;
   NormalizationMode normalization = NormalizationMode::LocalConsistent;
   MatchMode match_mode = MatchMode::Exact;
 };
@@ -42,6 +43,7 @@ struct AnalysisSummary {
   std::size_t kgram_size = 10;
   std::size_t max_gap = 6;
   double threshold = 0.0;
+  std::optional<double> containment_threshold;
   NormalizationMode normalization = NormalizationMode::LocalConsistent;
   MatchMode match_mode = MatchMode::Exact;
   double preprocess_ms = 0.0;

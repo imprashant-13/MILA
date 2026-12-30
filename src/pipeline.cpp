@@ -1,6 +1,8 @@
 #include "mila/pipeline.hpp"
 
 #include <algorithm>
+#include <array>
+#include <map>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -9,6 +11,11 @@ namespace mila {
 namespace {
 
 constexpr std::uint64_t kRollingBase = 0x9e3779b185ebca87ULL;
+constexpr std::size_t kMaxBucketAttempts = 65536;
+
+std::size_t anchor_kgram_size(std::size_t kgram_size) {
+  return kgram_size >= 6 ? std::max<std::size_t>(4, kgram_size / 2) : kgram_size;
+}
 
 bool tokens_equal(const NormalizedToken& a, const NormalizedToken& b) {
   return a.kind == b.kind && a.normalized == b.normalized;
@@ -27,6 +34,8 @@ std::uint64_t splitmix64(std::uint64_t value) {
 }
 
 struct IdBijection {
+  std::array<std::pair<std::string_view, std::string_view>, 32> small{};
+  std::size_t small_size = 0;
   std::unordered_map<std::string_view, std::string_view> a_to_b;
   std::unordered_map<std::string_view, std::string_view> b_to_a;
 
@@ -37,6 +46,18 @@ struct IdBijection {
     const std::string_view name_a = tok_a.original;
     const std::string_view name_b = tok_b.original;
 
+    for (std::size_t i = 0; i < small_size; ++i) {
+      if (small[i].first == name_a) {
+        return small[i].second == name_b;
+      }
+      if (small[i].second == name_b) {
+        return false;
+      }
+    }
+    if (small_size < small.size()) {
+      small[small_size++] = {name_a, name_b};
+      return true;
+    }
     auto it_ab = a_to_b.find(name_a);
     if (it_ab != a_to_b.end()) {
       return it_ab->second == name_b;
@@ -50,6 +71,40 @@ struct IdBijection {
     return true;
   }
 };
+
+void sort_and_dedup_regions(std::vector<MatchRegion>& regions);
+
+void suppress_contained_regions(std::vector<MatchRegion>& regions) {
+  std::sort(regions.begin(), regions.end(), [](const MatchRegion& lhs, const MatchRegion& rhs) {
+    const auto lhs_len_a = lhs.end_a - lhs.start_a;
+    const auto lhs_len_b = lhs.end_b - lhs.start_b;
+    const auto rhs_len_a = rhs.end_a - rhs.start_a;
+    const auto rhs_len_b = rhs.end_b - rhs.start_b;
+
+    if (lhs_len_a != rhs_len_a) {
+      return lhs_len_a > rhs_len_a;
+    }
+    if (lhs_len_b != rhs_len_b) {
+      return lhs_len_b > rhs_len_b;
+    }
+    return std::tie(lhs.start_a, lhs.end_a, lhs.start_b, lhs.end_b) <
+           std::tie(rhs.start_a, rhs.end_a, rhs.start_b, rhs.end_b);
+  });
+
+  std::vector<MatchRegion> kept;
+  for (const auto& region : regions) {
+    const bool contained = std::any_of(kept.begin(), kept.end(), [&](const MatchRegion& outer) {
+      return outer.start_a <= region.start_a && region.end_a <= outer.end_a &&
+             outer.start_b <= region.start_b && region.end_b <= outer.end_b;
+    });
+    if (!contained) {
+      kept.push_back(region);
+    }
+  }
+
+  sort_and_dedup_regions(kept);
+  regions = std::move(kept);
+}
 
 void sort_and_dedup_regions(std::vector<MatchRegion>& regions) {
   std::sort(regions.begin(), regions.end(), [](const MatchRegion& lhs, const MatchRegion& rhs) {
@@ -119,6 +174,9 @@ PairMetrics compute_pair_metrics(std::vector<MatchRegion> regions,
   result.coverage_a = comparable_a > 0 ? static_cast<double>(count_a) / static_cast<double>(comparable_a) : 0.0;
   result.coverage_b = comparable_b > 0 ? static_cast<double>(count_b) / static_cast<double>(comparable_b) : 0.0;
   result.similarity = symmetric_similarity(result.coverage_a, result.coverage_b);
+  result.containment_a = result.coverage_a;
+  result.containment_b = result.coverage_b;
+  result.max_containment = std::max(result.coverage_a, result.coverage_b);
   return result;
 }
 
@@ -377,6 +435,7 @@ PairMetrics compare_baseline(const std::vector<NormalizedToken>& tokens_a,
   }
 
   sort_and_dedup_regions(regions);
+  suppress_contained_regions(regions);
   return compute_pair_metrics(std::move(regions), tokens_a.size(), tokens_b.size(),
                               starter_mask_a, starter_mask_b);
 }
@@ -393,27 +452,66 @@ PairMetrics compare_fingerprinted(const std::vector<NormalizedToken>& tokens_a,
     throw std::invalid_argument("k-gram size must be at least 1");
   }
 
+  // Always index the smaller fingerprint list to reduce hash-table work.
+  const bool swapped = fp_a.size() > fp_b.size();
+  const auto& indexed_fp = swapped ? fp_a : fp_b;
+  const auto& scanned_fp = swapped ? fp_b : fp_a;
+  const auto& indexed_tokens = swapped ? tokens_a : tokens_b;
+  const auto& scanned_tokens = swapped ? tokens_b : tokens_a;
+  const auto* indexed_mask = swapped ? starter_mask_a : starter_mask_b;
+  const auto* scanned_mask = swapped ? starter_mask_b : starter_mask_a;
+
   std::unordered_map<std::uint64_t, std::vector<std::size_t>> positions_by_hash;
-  for (const auto& fp : fp_b) {
+  for (const auto& fp : indexed_fp) {
     positions_by_hash[fp.hash].push_back(fp.start);
   }
 
   std::unordered_map<std::int64_t, std::size_t> covered_end_by_diagonal;
   std::vector<MatchRegion> regions;
+  std::vector<std::uint8_t> covered_scanned(scanned_tokens.size(), 0);
+  std::vector<std::uint8_t> covered_indexed(indexed_tokens.size(), 0);
 
-  for (const auto& fp : fp_a) {
+  std::size_t remaining_scanned = 0;
+  std::size_t remaining_indexed = 0;
+  for (std::size_t i = 0; i < scanned_tokens.size(); ++i) {
+    if (!is_masked(scanned_mask, i)) {
+      ++remaining_scanned;
+    }
+  }
+  for (std::size_t i = 0; i < indexed_tokens.size(); ++i) {
+    if (!is_masked(indexed_mask, i)) {
+      ++remaining_indexed;
+    }
+  }
+  bool fully_covered = remaining_scanned == 0 && remaining_indexed == 0;
+
+  std::size_t hot_skipped = 0;
+  std::unordered_map<std::uint64_t, std::size_t> attempts_by_hash;
+
+  for (const auto& fp : scanned_fp) {
+    if (fully_covered) {
+      break;
+    }
+
     auto found = positions_by_hash.find(fp.hash);
     if (found == positions_by_hash.end()) {
       continue;
     }
 
     const std::size_t i = fp.start;
-    if (i + kgram_size > tokens_a.size()) {
+    if (i + kgram_size > scanned_tokens.size()) {
       continue;
     }
 
+    auto& attempts = attempts_by_hash[fp.hash];
     for (const std::size_t j : found->second) {
-      if (j + kgram_size > tokens_b.size()) {
+      if (attempts >= kMaxBucketAttempts) {
+        ++hot_skipped;
+        break;
+      }
+      ++attempts;
+
+      if (j + kgram_size > indexed_tokens.size()) {
         continue;
       }
 
@@ -424,19 +522,48 @@ PairMetrics compare_fingerprinted(const std::vector<NormalizedToken>& tokens_a,
       }
 
       MatchRegion region;
-      if (!try_verify_and_extend(tokens_a, tokens_b, i, j, kgram_size, mode,
-                                 starter_mask_a, starter_mask_b, region)) {
+      if (!try_verify_and_extend(scanned_tokens, indexed_tokens, i, j, kgram_size, mode,
+                                 scanned_mask, indexed_mask, region)) {
         continue;
       }
 
       regions.push_back(region);
       covered_end_by_diagonal[diagonal] = region.end_a;
+
+      for (std::size_t pos = region.start_a; pos < region.end_a; ++pos) {
+        if (!is_masked(scanned_mask, pos) && !covered_scanned[pos]) {
+          covered_scanned[pos] = 1;
+          --remaining_scanned;
+        }
+      }
+      for (std::size_t pos = region.start_b; pos < region.end_b; ++pos) {
+        if (!is_masked(indexed_mask, pos) && !covered_indexed[pos]) {
+          covered_indexed[pos] = 1;
+          --remaining_indexed;
+        }
+      }
+
+      fully_covered = remaining_scanned == 0 && remaining_indexed == 0;
+      if (fully_covered) {
+        break;
+      }
+    }
+  }
+
+  if (swapped) {
+    for (auto& region : regions) {
+      std::swap(region.start_a, region.start_b);
+      std::swap(region.end_a, region.end_b);
     }
   }
 
   sort_and_dedup_regions(regions);
-  return compute_pair_metrics(std::move(regions), tokens_a.size(), tokens_b.size(),
-                              starter_mask_a, starter_mask_b);
+  suppress_contained_regions(regions);
+
+  auto result = compute_pair_metrics(std::move(regions), tokens_a.size(), tokens_b.size(),
+                                     starter_mask_a, starter_mask_b);
+  result.hot_kgrams_skipped = hot_skipped;
+  return result;
 }
 
 PairMetrics compare_fingerprinted(const std::vector<NormalizedToken>& tokens_a,
@@ -466,44 +593,104 @@ PairMetrics compare_approximate(const std::vector<NormalizedToken>& tokens_a,
     throw std::invalid_argument("k-gram size must be at least 1");
   }
 
+  const std::size_t anchor_k = anchor_kgram_size(kgram_size);
+  return compare_approximate(tokens_a,
+                             tokens_b,
+                             build_fingerprints(tokens_a, anchor_k),
+                             build_fingerprints(tokens_b, anchor_k),
+                             kgram_size,
+                             max_gap,
+                             mode,
+                             starter_mask_a,
+                             starter_mask_b);
+}
+
+PairMetrics compare_approximate(const std::vector<NormalizedToken>& tokens_a,
+                                const std::vector<NormalizedToken>& tokens_b,
+                                const std::vector<Fingerprint>& anchor_fp_a,
+                                const std::vector<Fingerprint>& anchor_fp_b,
+                                std::size_t kgram_size,
+                                std::size_t max_gap,
+                                NormalizationMode mode,
+                                const std::vector<std::uint8_t>* starter_mask_a,
+                                const std::vector<std::uint8_t>* starter_mask_b) {
+  if (kgram_size == 0) {
+    throw std::invalid_argument("k-gram size must be at least 1");
+  }
+
   // Use a shorter verified anchor to recover fragmented edits while requiring chains to reach kgram_size.
-  const std::size_t anchor_k = kgram_size >= 6 ? std::max<std::size_t>(4, kgram_size / 2) : kgram_size;
-  const auto anchors = compare_fingerprinted(
-      tokens_a, tokens_b, anchor_k, mode, starter_mask_a, starter_mask_b).regions;
+  const std::size_t anchor_k = anchor_kgram_size(kgram_size);
+  const auto anchor_metrics = compare_fingerprinted(
+      tokens_a, tokens_b, anchor_fp_a, anchor_fp_b, anchor_k, mode, starter_mask_a, starter_mask_b);
+  const auto& anchors = anchor_metrics.regions;
 
   if (anchors.empty()) {
-    return compute_pair_metrics({}, tokens_a.size(), tokens_b.size(), starter_mask_a, starter_mask_b);
+    auto empty = compute_pair_metrics({}, tokens_a.size(), tokens_b.size(), starter_mask_a, starter_mask_b);
+    empty.hot_kgrams_skipped = anchor_metrics.hot_kgrams_skipped;
+    return empty;
   }
 
   // Chain collinear non-overlapping anchors separated by <= max_gap tokens in both files.
   const std::size_t count = anchors.size();
   std::vector<std::size_t> best_len(count, 0);
-  std::vector<std::size_t> chain_size(count, 1);
-  std::vector<std::size_t> chain_gap(count, 0);
   std::vector<int> prev(count, -1);
+  std::map<std::pair<std::size_t, std::size_t>, std::size_t> processed_ends;
 
   for (std::size_t idx = 0; idx < count; ++idx) {
     const std::size_t self_len = anchors[idx].end_a - anchors[idx].start_a;
     best_len[idx] = self_len;
 
-    for (std::size_t p = 0; p < idx; ++p) {
-      if (anchors[idx].start_a < anchors[p].end_a || anchors[idx].start_b < anchors[p].end_b) {
-        continue;
-      }
-      const std::size_t gap_a = anchors[idx].start_a - anchors[p].end_a;
-      const std::size_t gap_b = anchors[idx].start_b - anchors[p].end_b;
-      if (gap_a > max_gap || gap_b > max_gap) {
-        continue;
+    auto consider = [&](std::size_t pred) {
+      if (anchors[idx].start_a < anchors[pred].end_a ||
+          anchors[idx].start_b < anchors[pred].end_b) {
+        return;
       }
 
-      const std::size_t candidate = best_len[p] + self_len;
-      if (candidate > best_len[idx]) {
+      const auto gap_a = anchors[idx].start_a - anchors[pred].end_a;
+      const auto gap_b = anchors[idx].start_b - anchors[pred].end_b;
+      if (gap_a > max_gap || gap_b > max_gap) {
+        return;
+      }
+
+      const auto candidate = best_len[pred] + self_len;
+      const bool better_len = candidate > best_len[idx];
+      const bool earlier_tie =
+          candidate == best_len[idx] &&
+          (prev[idx] < 0 || pred < static_cast<std::size_t>(prev[idx]));
+
+      if (better_len || earlier_tie) {
         best_len[idx] = candidate;
-        chain_size[idx] = chain_size[p] + 1;
-        chain_gap[idx] = chain_gap[p] + std::max(gap_a, gap_b);
-        prev[idx] = static_cast<int>(p);
+        prev[idx] = static_cast<int>(pred);
+      }
+    };
+
+    const bool bounded_lookup =
+        max_gap <= 16 || (max_gap < idx && max_gap <= idx / (max_gap + 1));
+
+    if (bounded_lookup) {
+      for (std::size_t ga = 0; ga <= max_gap; ++ga) {
+        if (ga > anchors[idx].start_a) {
+          break;
+        }
+        for (std::size_t gb = 0; gb <= max_gap; ++gb) {
+          if (gb > anchors[idx].start_b) {
+            break;
+          }
+          const auto end_key = std::make_pair(anchors[idx].start_a - ga,
+                                              anchors[idx].start_b - gb);
+          auto it = processed_ends.find(end_key);
+          if (it != processed_ends.end()) {
+            consider(it->second);
+          }
+        }
+      }
+    } else {
+      for (std::size_t pred = 0; pred < idx; ++pred) {
+        consider(pred);
       }
     }
+
+    processed_ends[{anchors[idx].end_a, anchors[idx].end_b}] = idx;
   }
 
   // Accept anchors of length >= kgram_size OR verified collinear chains totaling >= kgram_size.
@@ -537,17 +724,24 @@ PairMetrics compare_approximate(const std::vector<NormalizedToken>& tokens_a,
       continue;
     }
 
-    std::size_t members = 0;
     for (int cur = static_cast<int>(end_idx); cur >= 0; cur = prev[static_cast<std::size_t>(cur)]) {
-      const auto ci = static_cast<std::size_t>(cur);
-      if (!keep[ci]) {
-        keep[ci] = 1;
-        ++members;
-      }
+      keep[static_cast<std::size_t>(cur)] = 1;
     }
-    if (members > 1) {
+  }
+
+  std::vector<std::size_t> child_count(count, 0);
+  for (std::size_t u = 0; u < count; ++u) {
+    if (!keep[u] || prev[u] < 0) {
+      continue;
+    }
+    const auto p = static_cast<std::size_t>(prev[u]);
+    ++child_count[p];
+    total_gap_tokens += std::max(anchors[u].start_a - anchors[p].end_a,
+                                 anchors[u].start_b - anchors[p].end_b);
+  }
+  for (std::size_t u = 0; u < count; ++u) {
+    if (keep[u] && prev[u] < 0 && child_count[u] > 0) {
       ++approx_chains;
-      total_gap_tokens += chain_gap[end_idx];
     }
   }
 
@@ -559,8 +753,11 @@ PairMetrics compare_approximate(const std::vector<NormalizedToken>& tokens_a,
   }
 
   sort_and_dedup_regions(accepted);
-  return compute_pair_metrics(std::move(accepted), tokens_a.size(), tokens_b.size(),
-                              starter_mask_a, starter_mask_b, approx_chains, total_gap_tokens);
+  suppress_contained_regions(accepted);
+  auto metrics = compute_pair_metrics(std::move(accepted), tokens_a.size(), tokens_b.size(),
+                                      starter_mask_a, starter_mask_b, approx_chains, total_gap_tokens);
+  metrics.hot_kgrams_skipped = anchor_metrics.hot_kgrams_skipped;
+  return metrics;
 }
 
 }  // namespace mila

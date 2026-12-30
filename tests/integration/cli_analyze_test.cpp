@@ -96,7 +96,7 @@ TEST(Analysis, ThreadCountsProduceIdenticalReports) {
   }
 
   std::vector<std::filesystem::path> outputs;
-  for (unsigned threads : {1u, 2u, 4u, 8u}) {
+  for (unsigned threads : {0u, 1u, 2u, 4u, 8u}) {
     mila::AnalysisOptions options;
     options.current_dir = input_dir;
     options.output_dir = temp.path / ("out" + std::to_string(threads));
@@ -106,8 +106,23 @@ TEST(Analysis, ThreadCountsProduceIdenticalReports) {
 
     const auto summary = mila::run_analysis(options);
     EXPECT_EQ(summary.pairs_compared, 3u);
+    if (threads == 0u) {
+      EXPECT_GE(summary.threads_used, 1u);
+      EXPECT_LE(summary.threads_used, 3u);
+    }
     outputs.push_back(options.output_dir);
   }
+
+  mila::AnalysisOptions capped_options;
+  capped_options.current_dir = input_dir;
+  capped_options.output_dir = temp.path / "out_capped";
+  capped_options.threads = 1000;
+  capped_options.kgram_size = 3;
+  capped_options.normalization = mila::NormalizationMode::LocalConsistent;
+  const auto capped_summary = mila::run_analysis(capped_options);
+  EXPECT_EQ(capped_summary.pairs_compared, 3u);
+  EXPECT_EQ(capped_summary.threads_used, 3u);
+  outputs.push_back(capped_options.output_dir);
 
   for (const char* filename : {"comparisons.csv", "summary.txt"}) {
     const std::string baseline = read_file_text(outputs[0] / filename);
@@ -131,7 +146,7 @@ TEST(Cli, AnalyzeEvaluateAndInvalidArguments) {
   }
 
   std::vector<std::filesystem::path> output_dirs;
-  for (const char* threads : {"1", "2", "4", "8"}) {
+  for (const char* threads : {"0", "1", "2", "4", "8", "1000"}) {
     const auto out = temp.path / (std::string("out") + threads);
     const int exit_code = run_cli({
         "analyze",
@@ -161,4 +176,13 @@ TEST(Cli, AnalyzeEvaluateAndInvalidArguments) {
   EXPECT_EQ(run_cli({"analyze", "--current", input_dir.string(),
                      "--output", (temp.path / "bad_norm").string(),
                      "--normalization", "nope"}), 2);
+  EXPECT_EQ(run_cli({"--help"}), 0);
+  EXPECT_EQ(run_cli({"analyze", "--help"}), 0);
+  EXPECT_EQ(run_cli({"analyze", "--current", input_dir.string(), "--output", (temp.path / "bad_gap").string(), "--max-gap", "-1"}), 2);
+  EXPECT_EQ(run_cli({"analyze", "--current", input_dir.string(), "--output", (temp.path / "bad_nan").string(), "--threshold", "nan"}), 2);
+  EXPECT_EQ(run_cli({"analyze", "--current", input_dir.string(), "--output", (temp.path / "bad_inf").string(), "--threshold", "inf"}), 2);
+  EXPECT_EQ(run_cli({"analyze", "--current", input_dir.string(), "--output", (temp.path / "bad_gt1").string(), "--threshold", "1.5"}), 2);
+  EXPECT_EQ(run_cli({"analyze", "--output", (temp.path / "missing_current").string()}), 2);
+  EXPECT_EQ(run_cli({"evaluate", "--dataset", MILA_EVAL_DATA_DIR, "--split", "bad"}), 2);
+  EXPECT_EQ(run_cli({"analyze", "--current", input_dir.string(), "--output", (temp.path / "bad_containment").string(), "--containment-threshold", "nan"}), 2);
 }

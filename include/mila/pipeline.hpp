@@ -78,6 +78,10 @@ struct PairMetrics {
   double coverage_a = 0.0;
   double coverage_b = 0.0;
   double similarity = 0.0;
+  double containment_a = 0.0;
+  double containment_b = 0.0;
+  double max_containment = 0.0;
+  std::size_t hot_kgrams_skipped = 0;
 };
 
 struct StarterFilter {
@@ -127,6 +131,16 @@ PairMetrics compare_fingerprinted(const std::vector<NormalizedToken>& tokens_a,
 
 PairMetrics compare_approximate(const std::vector<NormalizedToken>& tokens_a,
                                 const std::vector<NormalizedToken>& tokens_b,
+                                std::size_t kgram_size,
+                                std::size_t max_gap,
+                                NormalizationMode mode = NormalizationMode::LocalConsistent,
+                                const std::vector<std::uint8_t>* starter_mask_a = nullptr,
+                                const std::vector<std::uint8_t>* starter_mask_b = nullptr);
+
+PairMetrics compare_approximate(const std::vector<NormalizedToken>& tokens_a,
+                                const std::vector<NormalizedToken>& tokens_b,
+                                const std::vector<Fingerprint>& anchor_fp_a,
+                                const std::vector<Fingerprint>& anchor_fp_b,
                                 std::size_t kgram_size,
                                 std::size_t max_gap,
                                 NormalizationMode mode = NormalizationMode::LocalConsistent,

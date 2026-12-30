@@ -58,13 +58,13 @@ void print_usage() {
       << "Usage:\n"
       << "  mila tokenize FILE [FILE ...]\n"
       << "  mila analyze --current DIR --output DIR [--historical DIR] [--starter FILE ...]\n"
-      << "               [--threads N] [--kgram-size K] [--threshold T]\n"
-      << "               [--normalization local|consistent|structural]\n"
-      << "               [--mode exact|approximate] [--max-gap G]\n"
-      << "  mila evaluate --dataset DIR [--split dev|test|all] [--starter FILE ...]\n"
-      << "                [--kgram-size K] [--threshold T]\n"
-      << "                [--normalization local|consistent|structural]\n"
-      << "                [--mode exact|approximate] [--max-gap G]\n";
+      << "               [--threads N (0=auto)] [--kgram-size K (default 10)] [--threshold T (default 0.0)]\n"
+      << "               [--normalization local|consistent|structural (default local)]\n"
+      << "               [--mode exact|approximate (default exact)] [--max-gap G (default 6)] [--containment-threshold T]\n"
+      << "  mila evaluate --dataset DIR [--split dev|test|all (default test)] [--starter FILE ...]\n"
+      << "                [--kgram-size K (default 10)] [--threshold T (default 0.25)]\n"
+      << "                [--normalization local|consistent|structural (default local)]\n"
+      << "                [--mode exact|approximate (default exact)] [--max-gap G (default 6)] [--containment-threshold T]\n";
 }
 
 template <class Int>
@@ -121,14 +121,23 @@ bool next_arg(int& index, int argc, char** argv, std::string_view& out) {
 }
 
 int cmd_tokenize(int argc, char** argv) {
+  if (argc == 3 && (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")) {
+    print_usage();
+    return 0;
+  }
   if (argc < 3) {
     print_usage();
     return 2;
   }
 
   bool failed = false;
+  bool end_options = false;
   for (int i = 2; i < argc; ++i) {
-    if (argv[i][0] == '-') {
+    if (!end_options && std::string_view(argv[i]) == "--") {
+      end_options = true;
+      continue;
+    }
+    if (!end_options && argv[i][0] == '-') {
       std::cerr << "Unknown option: " << argv[i] << '\n';
       print_usage();
       return 2;
@@ -169,75 +178,93 @@ int cmd_tokenize(int argc, char** argv) {
 
 int cmd_analyze(int argc, char** argv) {
   mila::AnalysisOptions options;
+  bool max_gap_specified = false;
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view opt = argv[i];
+    if (opt == "--help" || opt == "-h") {
+      print_usage();
+      return 0;
+    }
     std::string_view val;
 
     if (opt == "--current") {
       if (!next_arg(i, argc, argv, val)) {
-        print_usage();
+        std::cerr << "mila analyze: missing value for " << opt << '\n';
         return 2;
       }
       options.current_dir = val;
     } else if (opt == "--historical") {
       if (!next_arg(i, argc, argv, val)) {
-        print_usage();
+        std::cerr << "mila analyze: invalid or missing value for " << opt << '\n';
         return 2;
       }
       options.historical_dir = std::filesystem::path(val);
     } else if (opt == "--output") {
       if (!next_arg(i, argc, argv, val)) {
-        print_usage();
+        std::cerr << "mila analyze: invalid or missing value for " << opt << '\n';
         return 2;
       }
       options.output_dir = val;
     } else if (opt == "--starter") {
       if (!next_arg(i, argc, argv, val)) {
-        print_usage();
+        std::cerr << "mila analyze: invalid or missing value for " << opt << '\n';
         return 2;
       }
       options.starter_files.emplace_back(val);
     } else if (opt == "--threads") {
-      if (!next_arg(i, argc, argv, val) || !parse_uint(val, options.threads) || options.threads == 0) {
-        print_usage();
+      if (!next_arg(i, argc, argv, val) || !parse_uint(val, options.threads)) {
+        std::cerr << "mila analyze: invalid or missing value for " << opt << '\n';
         return 2;
       }
     } else if (opt == "--kgram-size") {
       if (!next_arg(i, argc, argv, val) || !parse_uint(val, options.kgram_size) || options.kgram_size == 0) {
-        print_usage();
+        std::cerr << "mila analyze: invalid or missing value for " << opt << '\n';
         return 2;
       }
     } else if (opt == "--max-gap") {
+      max_gap_specified = true;
       if (!next_arg(i, argc, argv, val) || !parse_uint(val, options.max_gap)) {
-        print_usage();
+        std::cerr << "mila analyze: invalid or missing value for " << opt << '\n';
         return 2;
       }
     } else if (opt == "--threshold") {
       if (!next_arg(i, argc, argv, val) || !parse_double(val, options.threshold) ||
           options.threshold < 0.0 || options.threshold > 1.0) {
-        print_usage();
+        std::cerr << "mila analyze: invalid or missing value for " << opt << '\n';
         return 2;
       }
+    } else if (opt == "--containment-threshold") {
+      double threshold = 0.0;
+      if (!next_arg(i, argc, argv, val) || !parse_double(val, threshold) ||
+          threshold < 0.0 || threshold > 1.0) {
+        std::cerr << "mila analyze: invalid containment threshold\n";
+        return 2;
+      }
+      options.containment_threshold = threshold;
     } else if (opt == "--normalization") {
       if (!next_arg(i, argc, argv, val) || !parse_normalization(val, options.normalization)) {
-        print_usage();
+        std::cerr << "mila analyze: invalid or missing value for " << opt << '\n';
         return 2;
       }
     } else if (opt == "--mode") {
       if (!next_arg(i, argc, argv, val) || !parse_match_mode(val, options.match_mode)) {
-        print_usage();
+        std::cerr << "mila analyze: invalid or missing value for " << opt << '\n';
         return 2;
       }
     } else {
-      print_usage();
+      std::cerr << "mila analyze: unknown option " << opt << '\n';
       return 2;
     }
   }
 
   if (options.current_dir.empty() || options.output_dir.empty()) {
-    print_usage();
+    std::cerr << "mila analyze: --current and --output are required\n";
     return 2;
+  }
+
+  if (options.match_mode == mila::MatchMode::Exact && max_gap_specified) {
+    std::cerr << "warning: --max-gap is ignored in exact mode\n";
   }
 
   try {
@@ -261,65 +288,85 @@ int cmd_analyze(int argc, char** argv) {
 
 int cmd_evaluate(int argc, char** argv) {
   mila::EvaluationOptions options;
+  bool max_gap_explicit = false;
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view opt = argv[i];
+    if (opt == "--help" || opt == "-h") {
+      print_usage();
+      return 0;
+    }
     std::string_view val;
 
     if (opt == "--dataset") {
       if (!next_arg(i, argc, argv, val)) {
-        print_usage();
+        std::cerr << "mila evaluate: invalid or missing value for " << opt << '\n';
         return 2;
       }
       options.dataset_dir = val;
     } else if (opt == "--split") {
       if (!next_arg(i, argc, argv, val)) {
-        print_usage();
+        std::cerr << "mila evaluate: invalid or missing value for " << opt << '\n';
         return 2;
       }
       options.split = val;
     } else if (opt == "--starter") {
       if (!next_arg(i, argc, argv, val)) {
-        print_usage();
+        std::cerr << "mila evaluate: invalid or missing value for " << opt << '\n';
         return 2;
       }
       options.starter_files.emplace_back(val);
     } else if (opt == "--kgram-size") {
       if (!next_arg(i, argc, argv, val) || !parse_uint(val, options.kgram_size) || options.kgram_size == 0) {
-        print_usage();
+        std::cerr << "mila evaluate: invalid or missing value for " << opt << '\n';
         return 2;
       }
     } else if (opt == "--max-gap") {
       if (!next_arg(i, argc, argv, val) || !parse_uint(val, options.max_gap)) {
-        print_usage();
+        std::cerr << "mila evaluate: invalid or missing value for " << opt << '\n';
         return 2;
       }
+      max_gap_explicit = true;
     } else if (opt == "--threshold") {
       if (!next_arg(i, argc, argv, val) || !parse_double(val, options.threshold) ||
           options.threshold < 0.0 || options.threshold > 1.0) {
-        print_usage();
+        std::cerr << "mila evaluate: invalid or missing value for " << opt << '\n';
         return 2;
       }
+    } else if (opt == "--containment-threshold") {
+      double threshold = 0.0;
+      if (!next_arg(i, argc, argv, val) || !parse_double(val, threshold) ||
+          threshold < 0.0 || threshold > 1.0) {
+        std::cerr << "mila evaluate: invalid containment threshold\n";
+        return 2;
+      }
+      options.containment_threshold = threshold;
     } else if (opt == "--normalization") {
       if (!next_arg(i, argc, argv, val) || !parse_normalization(val, options.normalization)) {
-        print_usage();
+        std::cerr << "mila evaluate: invalid or missing value for " << opt << '\n';
         return 2;
       }
     } else if (opt == "--mode") {
       if (!next_arg(i, argc, argv, val) || !parse_match_mode(val, options.match_mode)) {
-        print_usage();
+        std::cerr << "mila evaluate: invalid or missing value for " << opt << '\n';
         return 2;
       }
     } else {
-      print_usage();
+      std::cerr << "mila evaluate: unknown option " << opt << '\n';
       return 2;
     }
   }
 
-  if (options.dataset_dir.empty() ||
-      (options.split != "dev" && options.split != "test" && options.split != "all")) {
-    print_usage();
+  if (options.dataset_dir.empty()) {
+    std::cerr << "mila evaluate: --dataset is required\n";
     return 2;
+  }
+  if (options.split != "dev" && options.split != "test" && options.split != "all") {
+    std::cerr << "mila evaluate: invalid --split value\n";
+    return 2;
+  }
+  if (max_gap_explicit && options.match_mode == mila::MatchMode::Exact) {
+    std::cerr << "mila evaluate: warning: --max-gap is ignored in exact mode\n";
   }
 
   try {
@@ -360,6 +407,10 @@ int main(int argc, char** argv) {
   }
 
   const std::string_view command = argv[1];
+  if (command == "--help" || command == "-h") {
+    print_usage();
+    return 0;
+  }
   if (command == "tokenize") {
     return cmd_tokenize(argc, argv);
   }

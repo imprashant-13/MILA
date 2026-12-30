@@ -1,6 +1,6 @@
 # MILA
 
-MILA is an offline Linux command-line tool written in C++23 that checks batches of single-file C++ submissions for lexical similarity.It produces matching line ranges, source snippets and coverage metrics so a reviewer knows where to look.It does not prove plagiarism or claim semantic equivalence.
+MILA is an offline Linux command-line tool written in C++23 that checks batches of single-file C++ submissions for lexical similarity.It produces matching line ranges,source snippets,coverage and containment metrics so a reviewer knows where to look.It does not prove plagiarism or claim semantic equivalence.
 
 Everything runs locally with no network access,no web UI,no database and no Docker.Submitted files are analyzed as text only and are never compiled into executables or executed.
 
@@ -15,12 +15,14 @@ Tested on Ubuntu 26.04.1 LTS (x86_64) with:
 - `g++` 15.2.0 (C++23)
 - CMake 4.2.3 and GNU Make
 - `libclang-21-dev` (Clang 21.1.8, providing `clang-c/Index.h` and `libclang.so`)
-- `libgtest-dev` (GoogleTest 1.17.0; optional if configured with `-DBUILD_TESTING=OFF`)
-- Python 3 and `/usr/bin/time` (only for `benchmarks/run_benchmarks.py`)
+- `libgtest-dev` (GoogleTest 1.17.0; optional with `-DBUILD_TESTING=OFF`)
+- Python 3 and `/usr/bin/time` (optional, for `benchmarks/run_benchmarks.py`)
 
 ```bash
 sudo apt-get install build-essential cmake libclang-21-dev libgtest-dev
 ```
+
+CMake discovers a matching `(include, lib)` pair from the same `/usr/lib/llvm-<major>` prefix (sorted numerically descending) and supports `-DMILA_LLVM_VERSION=<N>` or explicit `-DMILA_LIBCLANG_INCLUDE_DIR=... -DMILA_LIBCLANG_LIBRARY=...` overrides.
 
 ## Build and test
 
@@ -30,7 +32,7 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-To build the Release binary and standalone benchmark tool:
+To build Release binaries including the two standalone benchmark executables:
 
 ```bash
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DBUILD_BENCHMARKS=ON
@@ -51,25 +53,27 @@ cmake --build build-release -j"$(nproc)"
   --mode exact \
   --kgram-size 15 \
   --threshold 0.45 \
+  --containment-threshold 0.60 \
   --threads 4
 ```
 
-Options:
+Options for `analyze`:
 
 - `--current DIR` (required): directory of current `.cpp` submissions (scanned non-recursively).
 - `--output DIR` (required): must be absent or an empty directory. Symlinks and non-empty directories are rejected so prior results are never overwritten.
 - `--historical DIR` (optional): compares current vs current and current vs historical, never historical vs historical (`N*(N-1)/2 + N*H` pairs).
-- `--starter FILE` (optional, repeatable): instructor-provided starter code. Verified k-grams matching any starter file are excluded from both reported regions and the comparable-token denominator.
+- `--starter FILE` (optional, repeatable): instructor-provided starter code. Duplicate paths are deduplicated, and verified starter k-grams are excluded from both matched regions and the comparable-token denominator.
 - `--normalization local|consistent|structural` (default: `local`):
-  - `local`: hashes identifiers as `ID` so copied functions match even when moved or preceded by unrelated code, then verifies a region-local 1-to-1 identifier bijection when extending each match.
+  - `local`: hashes identifiers as `ID` so copied functions match even when moved or preceded by unrelated code, then verifies a region-local 1-to-1 identifier bijection when extending each match (using a stack fast path before falling back to reusable maps).
   - `consistent`: numbers distinct identifiers globally per file (`VAR_1`, `VAR_2`, ...). Higher precision at small `k`, but misses copied functions shifted by earlier helper code.
-  - `structural`: replaces every identifier with `ID` without checking bijection. Highest recall, slightly looser on short matches (for example `a = b + c` matches `x = x + x`).
+  - `structural`: replaces every identifier with `ID` without checking bijection. Highest recall, looser on short matches.
 - `--mode exact|approximate` (default: `exact`):
   - `exact`: verified maximal contiguous k-gram matches.
-  - `approximate`: seeds with shorter verified anchors (`max(4, k/2)` for `k >= 6`), chains collinear non-overlapping anchors separated by at most `--max-gap` tokens in both files, and accepts either a single anchor of length `>= k` or a chain whose total verified tokens reach `>= k`. Coverage counts verified anchor tokens only, never bridged gap tokens.
-- `--max-gap G` (default: `6`): maximum gap in tokens per side when chaining anchors in `approximate` mode.
+  - `approximate`: seeds with shorter verified anchors (`max(4, k/2)` for `k >= 6`), chains collinear non-overlapping anchors separated by at most `--max-gap` tokens in both files using a bounded `(max_gap + 1)^2` predecessor lookup, and accepts anchors of length `>= k` or chains totaling `>= k` verified tokens. Coverage counts verified anchor tokens only, never bridged gap tokens.
+- `--max-gap G` (default: `6`): maximum gap in tokens per side when chaining anchors in `approximate` mode (warns if specified explicitly with `--mode exact`).
 - `--kgram-size K` (default: `10`, must be `>= 1`): minimum contiguous or chained verified token length.
-- `--threshold T` (default: `0.0`, finite in `[0, 1]`): reports pairs with at least one accepted region and `similarity >= T`. The CLI default `0.0` shows all matching pairs and is not a calibrated plagiarism cutoff.
+- `--threshold T` (default: `0.0` for `analyze`, `0.25` for `evaluate`; finite in `[0, 1]`): reports pairs with at least one accepted region and `similarity >= T`. The `analyze` default `0.0` shows all matching pairs and is not a calibrated plagiarism cutoff.
+- `--containment-threshold T` (optional, finite in `[0, 1]`): also reports pairs where `max(coverage_a, coverage_b) >= T`, which helps catch small copied functions embedded in much larger programs.
 - `--threads N` (optional): `0` or omitted picks `min(hardware_concurrency, 8)`. Use `--threads 1` for sequential execution.
 
 Reports are written to a hidden sibling temp directory and renamed into place atomically when the run succeeds:
@@ -78,7 +82,7 @@ Reports are written to a hidden sibling temp directory and renamed into place at
 results/assignment/
 ├── summary.txt      # deterministic counts, settings, top 10 pairs, and review caveats
 ├── comparisons.csv  # RFC 4180 CSV with formula injection neutralized
-├── errors.txt       # created only when files were skipped or emitted warnings
+├── errors.txt       # created when files were skipped or emitted non-fatal warnings
 └── matches/
     └── <safe_a>__<safe_b>__<fnv1a64>.txt  # line/col ranges, metrics, starter counts, snippets
 ```
@@ -86,18 +90,18 @@ results/assignment/
 `comparisons.csv` columns:
 
 ```text
-submission_a,path_a,submission_b,path_b,comparison_type,matching_regions,longest_region_tokens,approx_chains,gap_tokens,coverage_a,coverage_b,similarity
+submission_a,path_a,submission_b,path_b,comparison_type,matching_regions,longest_region_tokens,approx_chains,gap_tokens,coverage_a,coverage_b,similarity,containment_a,containment_b,max_containment
 ```
 
-Wall-clock timings(`preprocess_ms`, `compare_ms`, `total_ms`) are printed to `stdout` instead of `summary.txt`, so generated report files stay byte-for-byte identical across thread counts.
+Wall-clock timings (`preprocess_ms`, `compare_ms`, `total_ms`) are printed to `stdout` instead of `summary.txt`, so generated report files stay byte-for-byte identical across thread counts.
 
 ### Tokenize individual files
 
 ```bash
-./build/mila tokenize path/to/file_a.cpp [path/to/file_b.cpp ...]
+./build/mila tokenize [--] path/to/file_a.cpp [path/to/file_b.cpp ...]
 ```
 
-Prints `<path>:<line>:<column> <kind> <escaped_spelling>` to `stdout` and diagnostics to `stderr`.
+Prints `<path>:<line>:<column> <kind> <escaped_spelling>` to `stdout` and diagnostics to `stderr`. Pass `--` before filenames starting with `-`.
 
 ### Evaluate on a labelled dataset
 
@@ -108,105 +112,100 @@ Prints `<path>:<line>:<column> <kind> <escaped_spelling>` to `stdout` and diagno
   --normalization local \
   --mode exact \
   --kgram-size 15 \
-  --threshold 0.45
+  --threshold 0.45 \
+  --containment-threshold 0.60
 ```
 
-Accepts the same `--normalization`, `--mode`, `--max-gap`, `--starter`, `--kgram-size`, and `--threshold` flags as `analyze`. Reads `labels.csv` (`submission_a,submission_b,label,relationship,split,family`), caches preprocessed files and prints confusion matrix counts(`TP`, `FP`, `TN`, `FN`) precision,recall,F1(zero denominators return `0`) and per-relationship hits.
+Defaults: `--split test` (`dev|test|all`), `--normalization local`, `--mode exact`, `--kgram-size 10`, `--max-gap 6`, `--threshold 0.25`. Validates UTF-8 BOM, strict `0`/`1` labels, non-empty columns, valid split names, and empty files; reports errored pairs cleanly without skewing `pairs_evaluated`.
 
-Exit codes: `0` success, `1` runtime/file error, `2` invalid CLI arguments.
+Exit codes: `0` success (or `-h`/`--help`), `1` runtime/file error, `2` invalid CLI arguments.
 
 ## How it works
 
-- **Tokenization (`src/tokenizer/clang_tokenizer.cpp`):** Reads each file once, enforces a 64 MiB cap (and libclang's `unsigned` offset limit), validates UTF-8 and rejects NUL bytes, and passes that buffer via `CXUnsavedFile` to `clang_parseTranslationUnit2` (`-std=c++23 -x c++`). Only the main-file byte range is tokenized, so included headers never leak into the token stream, and `CXToken_Comment` tokens are filtered out. Missing `#include` headers (verified against `#include` / `#include_next` lines), non-lexical parse/semantic diagnostics, and diagnostics inside headers are recorded as warnings; lexical/preprocessor errors, main-file `#error`, and libclang's `"missing terminating ... character"` warning fail tokenization.
-- **Rolling hash and verification (`src/pipeline.cpp`):** Hashes each `(kind, normalized)` token with FNV-1a 64-bit (kind byte, little-endian 64-bit length, raw bytes) plus SplitMix64 finalization, then rolls windows modulo `2^64` with odd base `0x9e3779b185ebca87`. Every candidate hit is verified against actual normalized tokens (plus a region-local 1-to-1 bijection in `local` mode), so hash collisions cannot produce fake matches. Coverage uses boolean masks so overlapping regions never double-count tokens, and similarity is `2 * coverage_A * coverage_B / (coverage_A + coverage_B)` (`0` when both are zero).
-- **Bounded pairwise scheduling (`src/analyzer.cpp`):** Instead of queueing one future/task per pair (`O(N^2)` memory), workers steal row indices via `std::atomic<std::size_t>` and launch at most `min(threads, submissions)` futures. Each worker keeps only pairs passing `--threshold` plus a local top-10 list for `summary.txt`.
-- **Differential testing (`tests/unit/differential_test.cpp`):** Fixed-seed randomized tests compare `compare_fingerprinted` directly against the independent non-hash `compare_baseline` across all three normalization modes, repeated-token sequences, overlapping matches, unrelated files, small edits, and starter masks.
+- **Tokenization (`src/tokenizer/clang_tokenizer.cpp`):** Reads each file once, enforces a 64 MiB cap (and libclang's `unsigned` offset limit), validates UTF-8 and rejects NUL bytes, and passes that buffer via `CXUnsavedFile` to `clang_parseTranslationUnit2` (`-std=c++23 -x c++`). Only the main-file byte range is tokenized, so included headers never leak into the token stream, and `CXToken_Comment` tokens are filtered out. Missing headers on `#include`/`#include_next` lines and non-fatal warnings are forwarded to `errors.txt` without incrementing `skipped_or_failed`, while lexical/preprocessor errors (including unterminated strings/comments) and `#error` directives fail the file.
+- **Rolling hash, suppression, and containment (`src/pipeline.cpp`):** Uses FNV-1a 64-bit (kind byte, little-endian length, raw bytes) + SplitMix64 finalization and polynomial rolling hashes modulo `2^64` with odd base `0x9e3779b185ebca87`. Always indexes the smaller fingerprint vector, reuses a scratch `IdBijection` (stack array fast path for up to 32 distinct identifiers), exits early once both files reach full non-starter coverage, and caps pathological hot buckets (`65536` attempts per bucket, reported via `hot_kgrams_skipped`). Strict 4D containment suppression drops nested redundant regions while preserving genuine duplicate copies. Similarity is `2 * coverage_a * coverage_b / (coverage_a + coverage_b)` (`0` when both are zero); containment metrics expose `coverage_a`, `coverage_b`, and `max(coverage_a, coverage_b)`.
+- **Bounded pairwise scheduling (`src/analyzer.cpp`):** Workers steal row indices via `std::atomic<std::size_t>` and launch at most `min(threads, submissions)` futures (`O(threads)` scheduling overhead rather than `O(N^2)`), keeping only pairs passing the reporting threshold plus a local top-10 list. In `approximate` mode, anchor fingerprints are precomputed once per submission.
 - **CSV safety (`src/analyzer.cpp`):** `csv_escape()` applies RFC 4180 quoting and prefixes values starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'` to prevent spreadsheet formula injection.
 
 ## Evaluation results
 
-`testdata/evaluation/` contains 39 labelled pairs across 8 disjoint problem families so derived variants never cross the split boundary:
+`testdata/evaluation/` contains **53 labelled pairs** across **12 disjoint problem families** so derived variants never cross the split boundary:
 
-- `dev` split (20 pairs, 9 positive / 11 negative): `dijkstra`, `matrix`, `quicksort`, `stack_calc`
-- `test` split (19 pairs, held out, 9 positive / 10 negative): `knapsack`, `bfs`, `merge_sort`, `trie`
+- `dev` split (27 pairs, 13 positive / 14 negative): `dijkstra`, `matrix`, `quicksort`, `stack_calc`, `union_find`, `stl_freq`
+- `test` split (26 pairs, held out, 13 positive / 13 negative): `knapsack`, `bfs`, `merge_sort`, `trie`, `binary_search`, `stl_window`
 - Starter files: `dev/matrix/mat_starter.cpp`, `test/knapsack/ks_starter.cpp`
 
-### `dev` split (tuning done strictly on `dev`)
+Hard cases added include asymmetric copies embedded in ~3.5x larger host programs, non-collinear reordered functions, inserted logging and dead `if (false)` blocks, slightly edited starter code (both copy and independent), independent textbook implementations, and short programs sharing heavy STL boilerplate.
 
-At `k = 10, threshold = 0.25, mode = exact` (no starter exclusion):
+### `dev` split (27 pairs)
 
-| Normalization | TP | FP | TN | FN | Precision | Recall | F1 |
+| Config | TP | FP | TN | FN | Precision | Recall | F1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `consistent` (global `VAR_i`) | 7 | 1 | 10 | 2 | 0.875 | 0.778 | 0.824 |
-| `structural` (`ID` only) | 9 | 7 | 4 | 0 | 0.563 | 1.000 | 0.720 |
-| `local` (`ID` + bijection) | 9 | 7 | 4 | 0 | 0.563 | 1.000 | 0.720 |
+| `consistent`, `exact`, `k=10, t=0.25` | 10 | 3 | 11 | 3 | 0.769 | 0.769 | 0.769 |
+| `local`, `exact`, `k=15, t=0.45` | 12 | 3 | 11 | 1 | 0.800 | 0.923 | 0.857 |
+| `local`, `approximate`, `k=15, t=0.45` | 12 | 4 | 10 | 1 | 0.750 | 0.923 | 0.828 |
+| `local`, `exact`, `k=15, t=0.45, c=0.60` | 13 | 3 | 11 | 0 | 0.812 | 1.000 | 0.897 |
+| `local`, `exact`, `k=15, t=0.45, c=0.60` + `mat_starter.cpp` | 12 | 1 | 13 | 1 | 0.923 | 0.923 | 0.923 |
+| `local`, `approximate`, `k=15, t=0.45, c=0.60` + `mat_starter.cpp` | 12 | 2 | 12 | 1 | 0.857 | 0.923 | 0.889 |
 
-At `k = 10, t = 0.25`, `local` and `structural` hit 7 false positives because common C++ idioms (such as `std::vector<int>(static_cast<size_t>(ID))` and index loops) share short 10-token spans. Sweeping `k` and `threshold` on `dev` (240 configs) resolved those collisions:
+What the `dev` errors actually were:
+- Without `--containment-threshold`, `dijk_large_host.cpp` was the lone FN (`sim=0.398`, `maxC=0.634`); enabling `c=0.60` caught it immediately (`R=1.000`).
+- Without `--starter`, `mat_boilerplate_only.cpp` (`sim=0.724`) and `mat_edited_starter_indep.cpp` (`sim=0.698`) were false positives; adding `mat_starter.cpp` eliminated both.
+- The remaining `dev` FP is `stl_boilerplate` (`freq_word_count.cpp` vs `freq_top_k_nums.cpp`, `sim=0.672, maxC=0.758`), and the remaining FN with starter exclusion is `mat_embedded.cpp` (`sim=0.165, maxC=0.406`).
 
-| Config (`dev`, 20 pairs) | TP | FP | TN | FN | Precision | Recall | F1 |
+### Held-out `test` split (26 pairs, never tuned on)
+
+| Config | TP | FP | TN | FN | Precision | Recall | F1 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `local`, `exact`, `k=15, t=0.45` | 9 | 1 | 10 | 0 | 0.900 | 1.000 | 0.947 |
-| `local`, `approximate` (`max-gap=6`), `k=15, t=0.50` | 9 | 1 | 10 | 0 | 0.900 | 1.000 | 0.947 |
-| `local`, `exact`, `k=15, t=0.45` + `mat_starter.cpp` | 8 | 0 | 11 | 1 | 1.000 | 0.889 | 0.941 |
+| Old baseline (`consistent`, `exact`, `k=10, t=0.25`) | 7 | 2 | 11 | 6 | 0.778 | 0.538 | 0.636 |
+| `local`, `exact`, `k=15, t=0.45` | 13 | 0 | 13 | 0 | 1.000 | 1.000 | 1.000 |
+| `local`, `approximate`, `k=15, t=0.45` | 13 | 3 | 10 | 0 | 0.812 | 1.000 | 0.897 |
+| `local`, `exact`, `k=15, t=0.45, c=0.60` | 13 | 0 | 13 | 0 | 1.000 | 1.000 | 1.000 |
+| `local`, `exact`, `k=15, t=0.45, c=0.60` + `ks_starter.cpp` | 13 | 0 | 13 | 0 | 1.000 | 1.000 | 1.000 |
+| `local`, `approximate`, `k=15, t=0.45, c=0.60` + `ks_starter.cpp` | 13 | 0 | 13 | 0 | 1.000 | 1.000 | 1.000 |
 
-Excluding `mat_starter.cpp` removed the `mat_boilerplate_only.cpp` false positive (0 FP), while pushing `mat_embedded.cpp` below `t = 0.45` because once `Matrix` was excluded, the copied `multiply()` function covered less than 45% of the larger histogram program.
-
-### Held-out `test` split (evaluated once, never tuned on)
-
-| Config (`test`, 19 pairs) | TP | FP | TN | FN | Precision | Recall | F1 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Old baseline (`consistent`, `exact`, `k=10, t=0.25`) | 5 | 0 | 10 | 4 | 1.000 | 0.556 | 0.714 |
-| `dev` winner (`local`, `exact`, `k=15, t=0.45`) | 9 | 0 | 10 | 0 | 1.000 | 1.000 | 1.000 |
-| `dev` approx (`local`, `approximate`, `max-gap=6`, `k=15, t=0.50`) | 9 | 0 | 10 | 0 | 1.000 | 1.000 | 1.000 |
-| `dev` winner + `ks_starter.cpp` | 9 | 0 | 10 | 0 | 1.000 | 1.000 | 1.000 |
-
-All three `embedded_function` / `renamed_embedded` positives on `test` moved from `0/3` (`consistent`) to `3/3` (`local`). 19 synthetic pairs is still a small controlled benchmark, so treat these numbers as proof that the normalization fix handles the tested transformations, not as real-world classroom accuracy.
+Note: synthetic pairs remain smaller and cleaner than real coursework. Treat these metrics as regression evidence on controlled transformations, not as expected real-world accuracy.
 
 ## Benchmarks
 
-Reproduce separate tokenization and pairwise-comparison benchmarks with:
+`mila_pipeline` has no `libclang` dependency, so compare benchmarks run in a pure C++ process with zero mapped Clang/LLVM libraries. Both benchmark binaries fork a fresh child process per row and collect `wait4()` `ru_maxrss`, preventing memory high-water marks from bleeding across rows.
 
 ```bash
-./build-release/mila_bench testdata/evaluation
+./build-release/mila_bench
+./build-release/mila_tokenize_bench testdata/evaluation
+python3 benchmarks/run_benchmarks.py --binary ./build-release/mila --current 24 --historical 8 --kgram-size 10 --repeats 3 --threads 1 2 4 8
 ```
 
-For end-to-end CLI scaling (also checking `comparisons.csv` byte-for-byte against `--threads 1`):
+Measured on **AMD Ryzen 5 3550H (4 cores / 8 threads)**, **13 GiB RAM**, **Ubuntu 26.04.1 LTS**, **`g++` 15.2.0**, **Clang 21.1.8**, Release build.
 
-```bash
-python3 benchmarks/run_benchmarks.py \
-  --binary ./build-release/mila \
-  --current 24 --historical 8 --kgram-size 10 --repeats 3 --threads 1 2 4 8
-```
+### Pure pairwise comparison (`mila_bench`, no `libclang`, ~220 tokens/file, `k=10`, `local`)
 
-Measured on **AMD Ryzen 5 3550H (4 cores / 8 threads)**, **13 GiB RAM**, **Ubuntu 26.04.1 LTS**, **`g++` 15.2.0**, **Clang 21.1.8**, Release build (`./build-release/mila_bench`).
-
-### Tokenization only (`testdata/evaluation`, 39 `.cpp` files, 15,900 tokens)
-
-| Threads | Tokenize (ms) | Files/s | Peak RSS (MiB) |
-|---:|---:|---:|---:|
-| 1 | 63289.9 | 0.6 | 441.3 |
-| 2 | 34013.0 | 1.1 | 441.3 |
-| 4 | 22204.4 | 1.8 | 441.3 |
-| 8 | 14383.7 | 2.7 | 699.1 |
-
-### Pure pairwise comparison only (~220 tokens/file, `k=10`, `local`)
+Note: in `approximate` mode, `mila_bench` builds anchor fingerprints inside each pair comparison; `mila analyze` precomputes them once per submission.
 
 | Workload | Mode | Threads | Compare (ms) | Pairs/s | Matches | Peak RSS (MiB) |
 |---|---|---:|---:|---:|---:|---:|
-| 100 current + 30 hist (7,950 pairs) | `exact` | 1 | 276.8 | 28717.7 | 85 | 441.3 |
-| 100 current + 30 hist (7,950 pairs) | `exact` | 2 | 155.7 | 51073.0 | 85 | 441.3 |
-| 100 current + 30 hist (7,950 pairs) | `exact` | 4 | 104.1 | 76373.7 | 85 | 441.3 |
-| 100 current + 30 hist (7,950 pairs) | `exact` | 8 | 82.9 | 95929.2 | 85 | 441.3 |
-| 200 current + 50 hist (29,900 pairs) | `exact` | 1 | 1140.8 | 26209.0 | 332 | 441.3 |
-| 200 current + 50 hist (29,900 pairs) | `exact` | 2 | 514.4 | 58121.1 | 332 | 441.3 |
-| 200 current + 50 hist (29,900 pairs) | `exact` | 4 | 330.2 | 90548.6 | 332 | 441.3 |
-| 200 current + 50 hist (29,900 pairs) | `exact` | 8 | 244.9 | 122108.5 | 332 | 441.3 |
-| 100 current + 30 hist (7,950 pairs) | `approximate` | 1 | 396.2 | 20064.4 | 134 | 441.3 |
-| 100 current + 30 hist (7,950 pairs) | `approximate` | 2 | 220.6 | 36044.4 | 134 | 441.3 |
-| 100 current + 30 hist (7,950 pairs) | `approximate` | 4 | 141.6 | 56135.0 | 134 | 441.3 |
-| 100 current + 30 hist (7,950 pairs) | `approximate` | 8 | 88.3 | 90059.1 | 134 | 441.3 |
+| 100 current + 30 hist (7,950 pairs) | `exact` | 1 | 315.4 | 25206.7 | 85 | 7.1 |
+| 100 current + 30 hist (7,950 pairs) | `exact` | 2 | 159.3 | 49896.6 | 85 | 7.0 |
+| 100 current + 30 hist (7,950 pairs) | `exact` | 4 | 90.5 | 87806.7 | 85 | 6.9 |
+| 100 current + 30 hist (7,950 pairs) | `exact` | 8 | 71.6 | 110993.3 | 85 | 6.9 |
+| 200 current + 50 hist (29,900 pairs) | `exact` | 1 | 1029.2 | 29052.7 | 332 | 9.8 |
+| 200 current + 50 hist (29,900 pairs) | `exact` | 2 | 508.8 | 58763.7 | 332 | 9.5 |
+| 200 current + 50 hist (29,900 pairs) | `exact` | 4 | 338.4 | 88355.2 | 332 | 9.5 |
+| 200 current + 50 hist (29,900 pairs) | `exact` | 8 | 241.9 | 123613.3 | 332 | 9.7 |
+| 100 current + 30 hist (7,950 pairs) | `approximate` | 1 | 402.6 | 19748.8 | 133 | 7.1 |
+| 100 current + 30 hist (7,950 pairs) | `approximate` | 2 | 213.8 | 37178.2 | 133 | 7.0 |
+| 100 current + 30 hist (7,950 pairs) | `approximate` | 4 | 116.3 | 68379.5 | 133 | 7.0 |
+| 100 current + 30 hist (7,950 pairs) | `approximate` | 8 | 82.6 | 96225.0 | 133 | 6.8 |
+| Adversarial `500x int x = 0;` (2,500 tokens each) | `exact` | 1 | 0.22 | - | 1 region | 4.5 |
 
-`Peak RSS` is `getrusage(RUSAGE_SELF)` high-water mark. Because `mila_bench` links `libclang`, its baseline `ru_maxrss` includes the mapped Clang/LLVM runtime in addition to the corpus. Tokenization dominates end-to-end runtime (tens of seconds for 39 files including standard headers), while pairwise comparison scales to ~122k pairs/s on 8 threads.
+### Tokenization only (`mila_tokenize_bench`, 57 real `.cpp` files)
+
+| Threads | Tokenize (ms) | Peak RSS (MiB) |
+|---:|---:|---:|
+| 1 | 88416.7 | 156.6 |
+| 2 | 48588.7 | 224.7 |
+| 4 | 30841.6 | 365.7 |
+| 8 | 22975.6 | 645.4 |
 
 ## Project layout
 
@@ -224,24 +223,25 @@ src/
   evaluation.cpp
   main.cpp             CLI entry point (tokenize, analyze, evaluate)
 tests/
-  unit/                7 GoogleTest unit and differential test suites
+  unit/                8 GoogleTest unit, differential, and adversarial suites
   integration/         CLI subprocess tests (including 1/2/4/8 thread determinism)
 testdata/
   milestone1/          Tokenizer fixtures (CRLF, empty, header isolation, bad UTF-8)
-  evaluation/          39-pair disjoint dev/test dataset and starter files
+  evaluation/          53-pair disjoint dev/test dataset and starter files
 benchmarks/
-  mila_bench.cpp       Separate tokenization and pairwise-comparison benchmark
-  run_benchmarks.py    End-to-end CLI benchmark and determinism verifier
+  mila_bench.cpp           Pure pairwise-comparison benchmark (no libclang)
+  mila_tokenize_bench.cpp  Isolated tokenization benchmark
+  run_benchmarks.py        End-to-end CLI scaling and determinism verifier
 ```
 
 ## Known limitations
 
 - **Lexical only:** Does not detect semantic equivalence, algorithmically equivalent rewrites, or heavy structural refactoring.
-- **Asymmetric copies:** Harmonic-mean coverage penalizes a small copied helper inside a much larger file (seen on `mat_embedded.cpp` once `mat_starter.cpp` was excluded).
-- **Non-collinear reordering:** `local` finds moved functions individually, but `approximate` chaining only links fragments in the same relative order.
-- **Edited starter code:** `--starter` masks exact verified starter k-grams, so minor edits inside starter code stop matching the mask on the edited lines.
-- **Idiom noise at low `k`/`t`:** At `k <= 10` and low thresholds, `local` and `structural` flag common C++ idioms; use higher values such as `--kgram-size 15 --threshold 0.45` when reviewing batches.
-- **Single-file submissions only:** Multi-file C++ projects are out of scope.
-- **`libclang` parse overhead:** Parsing a full translation unit per file is the main runtime bottleneck when submissions include standard library headers.
-- **Input limits:** Files over 64 MiB or containing NUL / invalid UTF-8 bytes are rejected.
+- **Short idiomatic C++ programs:** Heavily templated or boilerplate-heavy short programs (like `freq_word_count.cpp` vs `freq_top_k_nums.cpp`) still produce false positives under `local` normalization.
+- **Small copies in very large hosts:** Even with `--containment-threshold`, a short helper inside a much larger program with starter code excluded can fall below the cutoff (`mat_embedded.cpp` scored `maxC=0.406` once `mat_starter.cpp` was removed).
+- **Non-collinear reordering:** `local` finds moved functions individually, while `approximate` chaining links only fragments appearing in the same relative order.
+- **Edited starter code:** `--starter` masks exact verified starter k-grams; edits inside a starter block stop matching the mask on the edited lines.
+- **`libclang` parse overhead:** Full translation-unit parsing remains the dominant runtime and memory cost on real submissions with standard headers (23 s / 645 MiB at 8 threads for 57 files, vs 64 ms / 7.0 MiB for 7,950 pairwise comparisons).
+- **Single-file submissions and input limits:** Multi-file C++ projects, files over 64 MiB, and files containing NUL / invalid UTF-8 bytes are unsupported/rejected.
+- **Hot-bucket cap:** Extremely repetitive k-grams are capped at `65536` attempts per hash bucket to prevent quadratic blowups; skipped counts are recorded in `hot_kgrams_skipped`.
 - **Sanitizer gap:** No ASan/TSan run was executed because system `libclang` is uninstrumented.

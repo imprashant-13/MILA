@@ -134,7 +134,13 @@ std::vector<LabelEntry> load_labels_csv(const std::filesystem::path& csv_path) {
   std::vector<std::string> cols;
   std::size_t line_no = 1;
 
-  if (!read_csv_record(input, cols, line_no) || cols != expected_header) {
+  if (!read_csv_record(input, cols, line_no)) {
+    throw std::runtime_error("invalid labels CSV header");
+  }
+  if (!cols.empty() && cols[0].size() >= 3 && cols[0].compare(0, 3, "\xEF\xBB\xBF") == 0) {
+    cols[0].erase(0, 3);
+  }
+  if (cols != expected_header) {
     throw std::runtime_error("invalid labels CSV header");
   }
 
@@ -147,16 +153,18 @@ std::vector<LabelEntry> load_labels_csv(const std::filesystem::path& csv_path) {
       throw std::runtime_error("invalid labels CSV row " + std::to_string(line_no));
     }
 
-    int label = 0;
-    try {
-      std::size_t used = 0;
-      label = std::stoi(cols[2], &used);
-      if (used != cols[2].size() || (label != 0 && label != 1)) {
-        throw std::invalid_argument("label");
+    for (const auto& field : cols) {
+      if (field.empty()) {
+        throw std::runtime_error("empty field on CSV row " + std::to_string(line_no));
       }
-    } catch (...) {
+    }
+    if (cols[4] != "dev" && cols[4] != "test") {
+      throw std::runtime_error("invalid split on CSV row " + std::to_string(line_no));
+    }
+    if (cols[2] != "0" && cols[2] != "1") {
       throw std::runtime_error("invalid label on CSV row " + std::to_string(line_no));
     }
+    const int label = cols[2] == "1" ? 1 : 0;
 
     entries.push_back({cols[0], cols[1], label, cols[3], cols[4], cols[5]});
   }
@@ -169,11 +177,20 @@ std::vector<LabelEntry> load_labels_csv(const std::filesystem::path& csv_path) {
 }
 
 EvaluationResult run_evaluation(const EvaluationOptions& options) {
+  if (options.split != "dev" && options.split != "test" && options.split != "all") {
+    throw std::invalid_argument("split must be dev, test, or all");
+  }
   if (options.kgram_size == 0) {
     throw std::invalid_argument("k-gram size must be at least 1");
   }
   if (!std::isfinite(options.threshold) || options.threshold < 0.0 || options.threshold > 1.0) {
     throw std::invalid_argument("threshold must be between 0 and 1");
+  }
+  if (options.containment_threshold &&
+      (!std::isfinite(*options.containment_threshold) ||
+       *options.containment_threshold < 0.0 ||
+       *options.containment_threshold > 1.0)) {
+    throw std::invalid_argument("containment threshold must be between 0 and 1");
   }
 
   StarterFilter starter_filter;
@@ -216,6 +233,9 @@ EvaluationResult run_evaluation(const EvaluationOptions& options) {
     if (!tokenized.ok) {
       throw std::runtime_error(rel_path + ": " + tokenized.error);
     }
+    if (tokenized.is_empty) {
+      throw std::runtime_error(rel_path + ": empty file");
+    }
 
     CachedFile file;
     file.tokens = normalize_tokens(tokenized.tokens, options.normalization);
@@ -231,12 +251,11 @@ EvaluationResult run_evaluation(const EvaluationOptions& options) {
       continue;
     }
 
-    ++result.pairs_evaluated;
-    ++result.relationship_total[entry.relationship];
-
     try {
       const auto& file_a = load_cached(entry.submission_a);
       const auto& file_b = load_cached(entry.submission_b);
+      ++result.pairs_evaluated;
+      ++result.relationship_total[entry.relationship];
       const auto* mask_a = file_a.starter_mask.empty() ? nullptr : &file_a.starter_mask;
       const auto* mask_b = file_b.starter_mask.empty() ? nullptr : &file_b.starter_mask;
 
@@ -249,7 +268,12 @@ EvaluationResult run_evaluation(const EvaluationOptions& options) {
                                 options.kgram_size, options.max_gap,
                                 options.normalization, mask_a, mask_b);
 
-      const bool predicted_positive = !metrics.regions.empty() && metrics.similarity >= options.threshold;
+      const bool passes_similarity = metrics.similarity >= options.threshold;
+      const bool passes_containment =
+          options.containment_threshold.has_value() &&
+          metrics.max_containment >= *options.containment_threshold;
+      const bool predicted_positive =
+          !metrics.regions.empty() && (passes_similarity || passes_containment);
       if (entry.label == 1 && predicted_positive) {
         ++cm.tp;
         ++result.relationship_hits[entry.relationship];

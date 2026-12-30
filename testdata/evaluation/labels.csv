@@ -38,3 +38,17 @@ test/knapsack/ks_renamed.cpp,test/merge_sort/ms_indep_bottom_up.cpp,0,unrelated_
 test/bfs/bfs_indep.cpp,test/trie/trie_orig.cpp,0,unrelated_program,test,cross
 test/merge_sort/ms_orig.cpp,test/trie/trie_indep_map.cpp,0,unrelated_program,test,cross
 test/knapsack/ks_indep_memo.cpp,test/bfs/bfs_orig.cpp,0,unrelated_program,test,cross
+dev/dijkstra/dijk_orig.cpp,dev/dijkstra/dijk_large_host.cpp,1,asymmetric_containment,dev,dijkstra
+dev/quicksort/qs_orig.cpp,dev/quicksort/qs_reordered_funcs.cpp,1,reordered_functions,dev,quicksort
+dev/stack_calc/sc_orig.cpp,dev/stack_calc/sc_logged_dead.cpp,1,inserted_logging_dead_code,dev,stack_calc
+dev/matrix/mat_orig.cpp,dev/matrix/mat_edited_starter_copy.cpp,1,edited_starter_copy,dev,matrix
+dev/matrix/mat_orig.cpp,dev/matrix/mat_edited_starter_indep.cpp,0,edited_starter_only,dev,matrix
+dev/union_find/uf_orig.cpp,dev/union_find/uf_indep_iterative.cpp,0,independent_solution,dev,union_find
+dev/stl_freq/freq_word_count.cpp,dev/stl_freq/freq_top_k_nums.cpp,0,stl_boilerplate,dev,stl_freq
+test/bfs/bfs_orig.cpp,test/bfs/bfs_large_host.cpp,1,asymmetric_containment,test,bfs
+test/merge_sort/ms_orig.cpp,test/merge_sort/ms_reordered_funcs.cpp,1,reordered_functions,test,merge_sort
+test/trie/trie_orig.cpp,test/trie/trie_logged_dead.cpp,1,inserted_logging_dead_code,test,trie
+test/knapsack/ks_orig.cpp,test/knapsack/ks_edited_starter_copy.cpp,1,edited_starter_copy,test,knapsack
+test/knapsack/ks_orig.cpp,test/knapsack/ks_edited_starter_indep.cpp,0,edited_starter_only,test,knapsack
+test/binary_search/bs_orig.cpp,test/binary_search/bs_indep_half_open.cpp,0,independent_solution,test,binary_search
+test/stl_window/win_max_subarray.cpp,test/stl_window/win_merge_intervals.cpp,0,stl_boilerplate,test,stl_window

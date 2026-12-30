@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +42,7 @@ struct EvaluationOptions {
   std::size_t kgram_size = 10;
   std::size_t max_gap = 6;
   double threshold = 0.25;
+  std::optional<double> containment_threshold;
   NormalizationMode normalization = NormalizationMode::LocalConsistent;
   MatchMode match_mode = MatchMode::Exact;
 };

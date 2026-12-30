@@ -29,7 +29,9 @@ struct Submission {
   bool historical = false;
   std::vector<NormalizedToken> tokens;
   std::vector<Fingerprint> fingerprints;
+  std::vector<Fingerprint> anchor_fingerprints;
   std::vector<std::uint8_t> starter_mask;
+  std::vector<std::string> warnings;
 };
 
 struct PairResult {
@@ -183,8 +185,15 @@ Submission preprocess_submission(std::filesystem::path path,
     throw std::runtime_error("empty file");
   }
 
+  for (const auto& diagnostic : tokenized.diagnostics) {
+    if (diagnostic.severity == Diagnostic::Severity::Warning) {
+      submission.warnings.push_back(submission.id + ": " + diagnostic.message);
+    }
+  }
   submission.tokens = normalize_tokens(tokenized.tokens, normalization);
   submission.fingerprints = build_fingerprints(submission.tokens, kgram_size);
+  const auto anchor_k = kgram_size >= 6 ? std::max<std::size_t>(4, kgram_size / 2) : kgram_size;
+  submission.anchor_fingerprints = build_fingerprints(submission.tokens, anchor_k);
 
   if (starter_filter && !starter_filter->index.empty()) {
     submission.starter_mask = build_starter_mask(*starter_filter, submission.tokens, submission.fingerprints);
@@ -263,7 +272,7 @@ void write_comparisons_csv(const std::filesystem::path& csv_path,
 
   out << "submission_a,path_a,submission_b,path_b,comparison_type,"
       << "matching_regions,longest_region_tokens,approx_chains,gap_tokens,"
-      << "coverage_a,coverage_b,similarity\n"
+      << "coverage_a,coverage_b,similarity,containment_a,containment_b,max_containment\n"
       << std::fixed << std::setprecision(6);
 
   for (const auto& result : reported) {
@@ -280,7 +289,8 @@ void write_comparisons_csv(const std::filesystem::path& csv_path,
         << result.metrics.gap_tokens << ','
         << result.metrics.coverage_a << ','
         << result.metrics.coverage_b << ','
-        << result.metrics.similarity << '\n';
+        << result.metrics.similarity << ',' << result.metrics.containment_a << ','
+        << result.metrics.containment_b << ',' << result.metrics.max_containment << '\n';
   }
 
   if (!out) {
@@ -322,7 +332,13 @@ void write_match_reports(const std::filesystem::path& matches_dir,
         << std::fixed << std::setprecision(6)
         << "Coverage A: " << result.metrics.coverage_a << '\n'
         << "Coverage B: " << result.metrics.coverage_b << '\n'
-        << "Similarity: " << result.metrics.similarity << '\n';
+        << "Similarity: " << result.metrics.similarity << '\n'
+        << "Containment A: " << result.metrics.containment_a << '\n'
+        << "Containment B: " << result.metrics.containment_b << '\n'
+        << "Max containment: " << result.metrics.max_containment << '\n';
+    if (result.metrics.hot_kgrams_skipped > 0) {
+      out << "Hot k-grams skipped: " << result.metrics.hot_kgrams_skipped << '\n';
+    }
 
     for (const auto& region : result.metrics.regions) {
       const auto& first_a = sub_a.tokens[region.start_a];
@@ -436,6 +452,12 @@ AnalysisSummary run_analysis(const AnalysisOptions& options) {
   if (!std::isfinite(options.threshold) || options.threshold < 0.0 || options.threshold > 1.0) {
     throw std::invalid_argument("threshold must be between 0 and 1");
   }
+  if (options.containment_threshold &&
+      (!std::isfinite(*options.containment_threshold) ||
+       *options.containment_threshold < 0.0 ||
+       *options.containment_threshold > 1.0)) {
+    throw std::invalid_argument("containment threshold must be between 0 and 1");
+  }
 
   std::error_code ec;
   if (!std::filesystem::is_directory(options.current_dir, ec) || ec) {
@@ -455,6 +477,7 @@ AnalysisSummary run_analysis(const AnalysisOptions& options) {
   summary.kgram_size = options.kgram_size;
   summary.max_gap = options.max_gap;
   summary.threshold = options.threshold;
+  summary.containment_threshold = options.containment_threshold;
   summary.normalization = options.normalization;
   summary.match_mode = options.match_mode;
   summary.output_dir = output;
@@ -488,9 +511,11 @@ AnalysisSummary run_analysis(const AnalysisOptions& options) {
   register_entries(historical_files, true);
 
   const unsigned hardware_threads = std::thread::hardware_concurrency();
-  summary.threads_used = options.threads > 0
+  const std::size_t requested_threads = options.threads > 0
       ? options.threads
       : std::max<std::size_t>(1, std::min<std::size_t>(hardware_threads ? hardware_threads : 1, 8));
+  summary.threads_used = std::max<std::size_t>(
+      1, std::min<std::size_t>(requested_threads, input_entries.size()));
 
   const auto preprocess_start = Clock::now();
 
@@ -500,18 +525,28 @@ AnalysisSummary run_analysis(const AnalysisOptions& options) {
   if (!options.starter_files.empty()) {
     std::vector<std::vector<NormalizedToken>> starter_docs;
     starter_docs.reserve(options.starter_files.size());
+    std::unordered_set<std::string> seen_starters;
     for (const auto& starter_path : options.starter_files) {
+      std::error_code canonical_ec;
+      auto canonical = std::filesystem::weakly_canonical(starter_path, canonical_ec);
+      if (canonical_ec) {
+        canonical = std::filesystem::absolute(starter_path, canonical_ec);
+      }
+      if (!seen_starters.insert(canonical.string()).second) {
+        continue;
+      }
+
       const auto tokenized = tokenize_file(starter_path);
       if (!tokenized.ok) {
         throw std::invalid_argument("cannot tokenize starter file " + starter_path.string() + ": " + tokenized.error);
       }
       if (!tokenized.is_empty) {
         starter_docs.push_back(normalize_tokens(tokenized.tokens, options.normalization));
+        ++summary.starter_files_loaded;
       }
     }
     starter_filter = build_starter_filter(std::move(starter_docs), options.kgram_size);
     starter_ptr = &starter_filter;
-    summary.starter_files_loaded = options.starter_files.size();
   }
 
   std::vector<Submission> submissions;
@@ -530,7 +565,10 @@ AnalysisSummary run_analysis(const AnalysisOptions& options) {
     next_index = 1;
   }
 
-  if (summary.threads_used == 1) {
+  const std::size_t remaining = input_entries.size() - next_index;
+  const std::size_t preprocess_workers = std::min<std::size_t>(summary.threads_used, remaining);
+
+  if (preprocess_workers <= 1) {
     for (std::size_t i = next_index; i < input_entries.size(); ++i) {
       try {
         submissions.push_back(preprocess_submission(
@@ -540,10 +578,10 @@ AnalysisSummary run_analysis(const AnalysisOptions& options) {
         ++summary.skipped_or_failed;
       }
     }
-  } else if (next_index < input_entries.size()) {
-    ThreadPool pool(summary.threads_used);
+  } else {
+    ThreadPool pool(preprocess_workers);
     std::vector<std::future<Submission>> futures;
-    futures.reserve(input_entries.size() - next_index);
+    futures.reserve(remaining);
 
     for (std::size_t i = next_index; i < input_entries.size(); ++i) {
       futures.push_back(pool.submit([path = input_entries[i].first,
@@ -572,6 +610,7 @@ AnalysisSummary run_analysis(const AnalysisOptions& options) {
   });
 
   for (const auto& submission : submissions) {
+    summary.errors.insert(summary.errors.end(), submission.warnings.begin(), submission.warnings.end());
     if (submission.historical) {
       ++summary.historical_valid;
     } else {
@@ -617,13 +656,18 @@ AnalysisSummary run_analysis(const AnalysisOptions& options) {
                                     options.kgram_size, options.normalization,
                                     mask_a, mask_b)
             : compare_approximate(sub_a.tokens, sub_b.tokens,
+                                  sub_a.anchor_fingerprints, sub_b.anchor_fingerprints,
                                   options.kgram_size, options.max_gap,
                                   options.normalization, mask_a, mask_b);
 
         ++local.pairs_compared;
         PairResult pair{i, j, type, std::move(metrics)};
 
-        if (!pair.metrics.regions.empty() && pair.metrics.similarity >= options.threshold) {
+        const bool passes_similarity = pair.metrics.similarity >= options.threshold;
+        const bool passes_containment =
+            options.containment_threshold.has_value() &&
+            pair.metrics.max_containment >= *options.containment_threshold;
+        if (!pair.metrics.regions.empty() && (passes_similarity || passes_containment)) {
           local.reported.push_back(pair);
         }
         keep_top_pair(local.top_pairs, pair, submissions);
