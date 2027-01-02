@@ -1,8 +1,8 @@
 # MILA
 
-MILA is an offline Linux CLI tool written in C++23 for checking batches of single-file C++ submissions for lexical similarity. It prints matching line ranges, source snippets, coverage, and containment metrics so a human reviewer knows which pairs to inspect first. It does not prove plagiarism or claim semantic equivalence.
+MILA is an offline Linux CLI tool written in C++23 for checking batches of single file C++ submissions for lexical similarity.It prints matching line ranges, source snippets,coverage and containment metrics so a human reviewer knows which pairs to inspect first.It does not prove plagiarism or claim semantic equivalence.
 
-Everything runs locally with no network access, no web UI, no database, and no Docker. Submitted files are parsed as text only and are never compiled into binaries or executed.
+Everything runs locally with no network access,no web UI,no database and no Docker.Submitted files are parsed as text only and are never compiled into binaries or executed.
 
 ## Requirements
 
