@@ -12,151 +12,90 @@ namespace mila {
 namespace {
 
 // Stateful RFC 4180 CSV reader supporting CRLF, quoted newlines, escaped quotes, and strict closing quotes.
-bool read_csv_record(std::istream& input, std::vector<std::string>& out, std::size_t& line_no) {
+bool read_csv_record(std::istream& in, std::vector<std::string>& out, std::size_t& line_no) {
   out.clear();
-
   std::string field;
-  bool in_quotes = false;
-  bool saw_any = false;
-  bool field_closed = false;
+  bool in_quotes = false, closed = false, saw_any = false;
 
-  int ch = 0;
-  while ((ch = input.get()) != std::char_traits<char>::eof()) {
+  auto finish_field = [&]() {
+    out.push_back(std::move(field));
+    field.clear();
+    closed = false;
+  };
+
+  for (int ch = in.get(); ch != std::char_traits<char>::eof(); ch = in.get()) {
     const char c = static_cast<char>(ch);
     saw_any = true;
-
     if (in_quotes) {
-      if (c == '"') {
-        if (input.peek() == '"') {
-          input.get();
-          field.push_back('"');
-        } else {
-          in_quotes = false;
-          field_closed = true;
-        }
+      if (c == '"' && in.peek() == '"') {
+        in.get();
+        field.push_back('"');
+      } else if (c == '"') {
+        in_quotes = false;
+        closed = true;
       } else {
-        if (c == '\n') {
-          ++line_no;
-        }
+        if (c == '\n') ++line_no;
         field.push_back(c);
       }
       continue;
     }
-
-    if (field_closed) {
-      if (c == ',') {
-        out.push_back(std::move(field));
-        field.clear();
-        field_closed = false;
-        continue;
-      }
-      if (c == '\r') {
-        if (input.peek() == '\n') {
-          input.get();
-        }
-        ++line_no;
-        out.push_back(std::move(field));
-        return true;
-      }
-      if (c == '\n') {
-        ++line_no;
-        out.push_back(std::move(field));
-        return true;
-      }
+    if (c == ',') {
+      finish_field();
+    } else if (c == '\r' || c == '\n') {
+      if (c == '\r' && in.peek() == '\n') in.get();
+      ++line_no;
+      finish_field();
+      return true;
+    } else if (closed) {
       throw std::runtime_error("invalid character after closing CSV quote");
-    }
-
-    if (c == '"') {
-      if (!field.empty()) {
-        throw std::runtime_error("invalid CSV quote");
-      }
+    } else if (c == '"') {
+      if (!field.empty()) throw std::runtime_error("invalid CSV quote");
       in_quotes = true;
-    } else if (c == ',') {
-      out.push_back(std::move(field));
-      field.clear();
-    } else if (c == '\r') {
-      if (input.peek() == '\n') {
-        input.get();
-      }
-      ++line_no;
-      out.push_back(std::move(field));
-      return true;
-    } else if (c == '\n') {
-      ++line_no;
-      out.push_back(std::move(field));
-      return true;
     } else {
       field.push_back(c);
     }
   }
 
-  if (in_quotes) {
-    throw std::runtime_error("unterminated CSV quote");
-  }
-  if (!saw_any) {
-    return false;
-  }
-
+  if (in_quotes) throw std::runtime_error("unterminated CSV quote");
+  if (!saw_any) return false;
   out.push_back(std::move(field));
   return true;
+}
+
+void check_threshold(double value, const char* name) {
+  if (!std::isfinite(value) || value < 0.0 || value > 1.0) {
+    throw std::invalid_argument(std::string(name) + " must be between 0 and 1");
+  }
 }
 
 }  // namespace
 
 EvalMetrics compute_metrics(const ConfusionMatrix& cm) {
-  EvalMetrics metrics;
-  metrics.matrix = cm;
-
-  const auto predicted_positive = cm.tp + cm.fp;
-  const auto actual_positive = cm.tp + cm.fn;
-
-  metrics.precision = predicted_positive > 0
-      ? static_cast<double>(cm.tp) / static_cast<double>(predicted_positive)
-      : 0.0;
-  metrics.recall = actual_positive > 0
-      ? static_cast<double>(cm.tp) / static_cast<double>(actual_positive)
-      : 0.0;
-
-  const double denom = metrics.precision + metrics.recall;
-  metrics.f1 = denom > 0.0 ? (2.0 * metrics.precision * metrics.recall) / denom : 0.0;
-  return metrics;
+  const auto pred_pos = cm.tp + cm.fp;
+  const auto act_pos = cm.tp + cm.fn;
+  const double p = pred_pos ? static_cast<double>(cm.tp) / static_cast<double>(pred_pos) : 0.0;
+  const double r = act_pos ? static_cast<double>(cm.tp) / static_cast<double>(act_pos) : 0.0;
+  return {cm, p, r, (p + r) > 0.0 ? (2.0 * p * r) / (p + r) : 0.0};
 }
 
 std::vector<LabelEntry> load_labels_csv(const std::filesystem::path& csv_path) {
-  std::ifstream input(csv_path, std::ios::binary);
-  if (!input) {
-    throw std::runtime_error("cannot open labels CSV: " + csv_path.string());
-  }
+  std::ifstream in(csv_path, std::ios::binary);
+  if (!in) throw std::runtime_error("cannot open labels CSV: " + csv_path.string());
 
-  const std::vector<std::string> expected_header{
+  const std::vector<std::string> header{
       "submission_a", "submission_b", "label", "relationship", "split", "family"};
-
   std::vector<std::string> cols;
   std::size_t line_no = 1;
-
-  if (!read_csv_record(input, cols, line_no)) {
-    throw std::runtime_error("invalid labels CSV header");
-  }
-  if (!cols.empty() && cols[0].size() >= 3 && cols[0].compare(0, 3, "\xEF\xBB\xBF") == 0) {
-    cols[0].erase(0, 3);
-  }
-  if (cols != expected_header) {
-    throw std::runtime_error("invalid labels CSV header");
-  }
+  if (!read_csv_record(in, cols, line_no)) throw std::runtime_error("invalid labels CSV header");
+  if (!cols.empty() && cols[0].starts_with("\xEF\xBB\xBF")) cols[0].erase(0, 3);
+  if (cols != header) throw std::runtime_error("invalid labels CSV header");
 
   std::vector<LabelEntry> entries;
-  while (read_csv_record(input, cols, line_no)) {
-    if (cols.size() == 1 && cols[0].empty()) {
-      continue;
-    }
-    if (cols.size() != 6) {
-      throw std::runtime_error("invalid labels CSV row " + std::to_string(line_no));
-    }
-
-    for (const auto& field : cols) {
-      if (field.empty()) {
-        throw std::runtime_error("empty field on CSV row " + std::to_string(line_no));
-      }
+  while (read_csv_record(in, cols, line_no)) {
+    if (cols.size() == 1 && cols[0].empty()) continue;
+    if (cols.size() != 6) throw std::runtime_error("invalid labels CSV row " + std::to_string(line_no));
+    for (const auto& f : cols) {
+      if (f.empty()) throw std::runtime_error("empty field on CSV row " + std::to_string(line_no));
     }
     if (cols[4] != "dev" && cols[4] != "test") {
       throw std::runtime_error("invalid split on CSV row " + std::to_string(line_no));
@@ -164,15 +103,9 @@ std::vector<LabelEntry> load_labels_csv(const std::filesystem::path& csv_path) {
     if (cols[2] != "0" && cols[2] != "1") {
       throw std::runtime_error("invalid label on CSV row " + std::to_string(line_no));
     }
-    const int label = cols[2] == "1" ? 1 : 0;
-
-    entries.push_back({cols[0], cols[1], label, cols[3], cols[4], cols[5]});
+    entries.push_back({cols[0], cols[1], cols[2] == "1" ? 1 : 0, cols[3], cols[4], cols[5]});
   }
-
-  if (input.bad()) {
-    throw std::runtime_error("error reading labels CSV");
-  }
-
+  if (in.bad()) throw std::runtime_error("error reading labels CSV");
   return entries;
 }
 
@@ -180,34 +113,21 @@ EvaluationResult run_evaluation(const EvaluationOptions& options) {
   if (options.split != "dev" && options.split != "test" && options.split != "all") {
     throw std::invalid_argument("split must be dev, test, or all");
   }
-  if (options.kgram_size == 0) {
-    throw std::invalid_argument("k-gram size must be at least 1");
-  }
-  if (!std::isfinite(options.threshold) || options.threshold < 0.0 || options.threshold > 1.0) {
-    throw std::invalid_argument("threshold must be between 0 and 1");
-  }
-  if (options.containment_threshold &&
-      (!std::isfinite(*options.containment_threshold) ||
-       *options.containment_threshold < 0.0 ||
-       *options.containment_threshold > 1.0)) {
-    throw std::invalid_argument("containment threshold must be between 0 and 1");
-  }
+  if (options.kgram_size == 0) throw std::invalid_argument("k-gram size must be at least 1");
+  check_threshold(options.threshold, "threshold");
+  if (options.containment_threshold) check_threshold(*options.containment_threshold, "containment threshold");
 
-  StarterFilter starter_filter;
+  StarterFilter starter;
   const StarterFilter* starter_ptr = nullptr;
   if (!options.starter_files.empty()) {
-    std::vector<std::vector<NormalizedToken>> starter_docs;
+    std::vector<std::vector<NormalizedToken>> docs;
     for (const auto& path : options.starter_files) {
-      const auto tokenized = tokenize_file(path);
-      if (!tokenized.ok) {
-        throw std::invalid_argument("cannot tokenize starter file " + path.string() + ": " + tokenized.error);
-      }
-      if (!tokenized.is_empty) {
-        starter_docs.push_back(normalize_tokens(tokenized.tokens, options.normalization));
-      }
+      const auto tok = tokenize_file(path);
+      if (!tok.ok) throw std::invalid_argument("cannot tokenize starter file " + path.string() + ": " + tok.error);
+      if (!tok.is_empty) docs.push_back(normalize_tokens(tok.tokens, options.normalization));
     }
-    starter_filter = build_starter_filter(std::move(starter_docs), options.kgram_size);
-    starter_ptr = &starter_filter;
+    starter = build_starter_filter(std::move(docs), options.kgram_size);
+    starter_ptr = &starter;
   }
 
   struct CachedFile {
@@ -215,69 +135,48 @@ EvaluationResult run_evaluation(const EvaluationOptions& options) {
     std::vector<Fingerprint> fingerprints;
     std::vector<std::uint8_t> starter_mask;
   };
-
-  EvaluationResult result;
-  ConfusionMatrix cm;
-
   const auto labels = load_labels_csv(options.dataset_dir / "labels.csv");
   std::unordered_map<std::string, CachedFile> cache;
   cache.reserve(labels.size() * 2);
 
-  auto load_cached = [&](const std::string& rel_path) -> const CachedFile& {
-    auto it = cache.find(rel_path);
-    if (it != cache.end()) {
-      return it->second;
-    }
-
-    const auto tokenized = tokenize_file(options.dataset_dir / rel_path);
-    if (!tokenized.ok) {
-      throw std::runtime_error(rel_path + ": " + tokenized.error);
-    }
-    if (tokenized.is_empty) {
-      throw std::runtime_error(rel_path + ": empty file");
-    }
-
-    CachedFile file;
-    file.tokens = normalize_tokens(tokenized.tokens, options.normalization);
-    file.fingerprints = build_fingerprints(file.tokens, options.kgram_size);
+  auto load = [&](const std::string& rel) -> const CachedFile& {
+    if (auto it = cache.find(rel); it != cache.end()) return it->second;
+    const auto tok = tokenize_file(options.dataset_dir / rel);
+    if (!tok.ok) throw std::runtime_error(rel + ": " + tok.error);
+    if (tok.is_empty) throw std::runtime_error(rel + ": empty file");
+    CachedFile f;
+    f.tokens = normalize_tokens(tok.tokens, options.normalization);
+    f.fingerprints = build_fingerprints(f.tokens, options.kgram_size);
     if (starter_ptr && !starter_ptr->index.empty()) {
-      file.starter_mask = build_starter_mask(*starter_ptr, file.tokens, file.fingerprints);
+      f.starter_mask = build_starter_mask(*starter_ptr, f.tokens, f.fingerprints);
     }
-    return cache.emplace(rel_path, std::move(file)).first->second;
+    return cache.emplace(rel, std::move(f)).first->second;
   };
 
+  EvaluationResult result;
+  ConfusionMatrix cm;
   for (const auto& entry : labels) {
-    if (options.split != "all" && entry.split != options.split) {
-      continue;
-    }
-
+    if (options.split != "all" && entry.split != options.split) continue;
     try {
-      const auto& file_a = load_cached(entry.submission_a);
-      const auto& file_b = load_cached(entry.submission_b);
+      const auto& a = load(entry.submission_a);
+      const auto& b = load(entry.submission_b);
       ++result.pairs_evaluated;
       ++result.relationship_total[entry.relationship];
-      const auto* mask_a = file_a.starter_mask.empty() ? nullptr : &file_a.starter_mask;
-      const auto* mask_b = file_b.starter_mask.empty() ? nullptr : &file_b.starter_mask;
-
-      const auto metrics = options.match_mode == MatchMode::Exact
-          ? compare_fingerprinted(file_a.tokens, file_b.tokens,
-                                  file_a.fingerprints, file_b.fingerprints,
-                                  options.kgram_size, options.normalization,
-                                  mask_a, mask_b)
-          : compare_approximate(file_a.tokens, file_b.tokens,
-                                options.kgram_size, options.max_gap,
-                                options.normalization, mask_a, mask_b);
-
-      const bool passes_similarity = metrics.similarity >= options.threshold;
-      const bool passes_containment =
-          options.containment_threshold.has_value() &&
-          metrics.max_containment >= *options.containment_threshold;
-      const bool predicted_positive =
-          !metrics.regions.empty() && (passes_similarity || passes_containment);
-      if (entry.label == 1 && predicted_positive) {
+      const auto* ma = a.starter_mask.empty() ? nullptr : &a.starter_mask;
+      const auto* mb = b.starter_mask.empty() ? nullptr : &b.starter_mask;
+      const auto m = options.match_mode == MatchMode::Exact
+                         ? compare_fingerprinted(a.tokens, b.tokens, a.fingerprints, b.fingerprints,
+                                                 options.kgram_size, options.normalization, ma, mb)
+                         : compare_approximate(a.tokens, b.tokens, options.kgram_size, options.max_gap,
+                                               options.normalization, ma, mb);
+      const bool pred = !m.regions.empty() &&
+                        (m.similarity >= options.threshold ||
+                         (options.containment_threshold &&
+                          m.max_containment >= *options.containment_threshold));
+      if (entry.label == 1 && pred) {
         ++cm.tp;
         ++result.relationship_hits[entry.relationship];
-      } else if (predicted_positive) {
+      } else if (pred) {
         ++cm.fp;
       } else if (entry.label == 1) {
         ++cm.fn;
@@ -288,7 +187,6 @@ EvaluationResult run_evaluation(const EvaluationOptions& options) {
       result.errors.push_back(err.what());
     }
   }
-
   result.overall = compute_metrics(cm);
   return result;
 }
@@ -297,14 +195,8 @@ EvaluationResult run_evaluation(const std::filesystem::path& dataset_dir,
                                 std::string_view split,
                                 std::size_t kgram_size,
                                 double threshold) {
-  EvaluationOptions options;
-  options.dataset_dir = dataset_dir;
-  options.split = std::string(split);
-  options.kgram_size = kgram_size;
-  options.threshold = threshold;
-  options.normalization = NormalizationMode::Consistent;
-  options.match_mode = MatchMode::Exact;
-  return run_evaluation(options);
+  return run_evaluation({dataset_dir, std::string(split), {}, kgram_size, 6, threshold, {},
+                         NormalizationMode::Consistent, MatchMode::Exact});
 }
 
 }  // namespace mila
